@@ -834,6 +834,16 @@ function resetLapProgress() {
   race.lap = 0; race.lapStartMs = null; race.trace = null; race.prevFr = -1;
   race.cp = 0;
   race.launchReady = true;   // 起步小喷就绪(R/回起点后首次踩油门触发)
+  race.started = false;      // 比赛重置: AI 网格待命, 玩家前进才出发
+  race.startedAtMs = 0;
+  // AI 一起回到发车位(R/传送/加AI 全部走此路径 => 全员复位重新开始比赛)
+  for (const ai of aiList) {
+    ai.speed = 0; ai.steer = 0;
+    ai.heading = ai.velDir = SPAWN.heading;
+    ai.x = ai.homeX; ai.z = ai.homeZ;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.hintFr = 0; ai.lap = 0;
+    ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
+  }
   updateLapUI();
 }
 document.getElementById('lapClear').onclick = () => {
@@ -1093,17 +1103,8 @@ function removeAI() {
   ai.root.traverse(o => { if (o.isMesh && o.geometry) o.geometry.dispose(); });
   updateAiHud();
 }
-// 公平开赛: 全员回 R 点, 玩家前进 AI 才出发
+// 公平开赛: 全员回 R 点, 玩家前进 AI 才出发(复位逻辑集中在 resetLapProgress)
 function resetAllToGrid() {
-  resetLapProgress();
-  race.started = false;
-  for (const ai of aiList) {
-    ai.speed = 0; ai.steer = 0;
-    ai.heading = ai.velDir = SPAWN.heading;
-    ai.x = ai.homeX; ai.z = ai.homeZ;
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.hintFr = 0; ai.lap = 0;
-    ai.lapT0 = null; ai.recAcc = 0; ai.buf = null;
-  }
   window.respawnToSpawn && window.respawnToSpawn();
   race.started = false;
 }
@@ -1182,8 +1183,10 @@ function updateAIs(dt) {
   updateAIs.prevStarted = race.started;
   if (!aiAvoidList)
     aiAvoidList = solidColliders.concat(obstacles.map(o => ({ x: o.position.x, z: o.position.z, r: 1.2 })));
+  // 起步礼仪期(2.5s): AI 不许顶撞玩家 —— 近身只让 AI 减速, 碰撞分离只推 AI
+  const grace = race.started && performance.now() - (race.startedAtMs || 0) < 2500;
   const aiTraffic = [];
-  if (kartRoot) aiTraffic.push({ x: kartRoot.position.x, z: kartRoot.position.z, v: Math.abs(drive.speed) });
+  if (kartRoot) aiTraffic.push({ x: kartRoot.position.x, z: kartRoot.position.z, v: Math.abs(drive.speed), player: true });
   for (const o of aiList) aiTraffic.push({ x: o.x, z: o.z, v: o.speed });
   for (let k = 0; k < aiList.length; k++) {
     const ai = aiList[k];
@@ -1242,7 +1245,11 @@ function updateAIs(dt) {
       const bd = Math.hypot(bx, bz);
       if (bd < 0.1 || bd > 9) continue;
       const fwd = (bx * Math.sin(ai.heading) + bz * Math.cos(ai.heading)) / bd;
-      if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
+      if (fwd > 0.7) {
+        let cap = b.v + (bd - 2.4) * 2.5;
+        if (grace && b.player) cap = Math.min(cap, b.v + 0.5);   // 礼仪期: 不超玩家车
+        vCap = Math.min(vCap, cap);
+      }
     }
     // 速度 = 记录曲线完整复刻(无任何削弱) + 起步小喷窗口加成
     const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
@@ -1313,7 +1320,7 @@ function updateAIs(dt) {
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
     }
   }
-  // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4)
+  // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4); 礼仪期规则见 grace
   const bodies = [];
   if (kartRoot) bodies.push({ x: kartRoot.position.x, z: kartRoot.position.z, vx: Math.sin(drive.velDir) * drive.speed, vz: Math.cos(drive.velDir) * drive.speed, player: true });
   for (const ai of aiList) bodies.push({ x: ai.x, z: ai.z, vx: Math.sin(ai.velDir) * ai.speed, vz: Math.cos(ai.velDir) * ai.speed, ai, self: ai });
@@ -1322,8 +1329,18 @@ function updateAIs(dt) {
       const A = bodies[i], B = bodies[j];
       const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz);
       if (d >= AI_RADIUS * 2 || d < 1e-4) continue;
-      const nx = dx / d, nz = dz / d, push = (AI_RADIUS * 2 - d) / 2;
-      A.x -= nx * push; A.z -= nz * push; B.x += nx * push; B.z += nz * push;
+      const nx = dx / d, nz = dz / d, push = AI_RADIUS * 2 - d;
+      const withPlayer = A.player || B.player;
+      if (withPlayer && grace) {
+        // 礼仪期: 玩家位置与速度完全不动, AI 全额退让 + 减速
+        const P = A.player ? A : B, Q = A.player ? B : A;
+        const sn = P.player ? 1 : -1;              // 从玩家指向 AI 的方向
+        Q.x += sn * nx * push; Q.z += sn * nz * push;
+        Q.ai.speed *= 0.6;
+        continue;
+      }
+      const px = withPlayer ? nx * push * 0.5 : nx * push / 2, pz = withPlayer ? nz * push * 0.5 : nz * push / 2;
+      A.x -= px; A.z -= pz; B.x += px; B.z += pz;
       const rv = (B.vx - A.vx) * nx + (B.vz - A.vz) * nz;
       if (rv < 0) {
         const imp = -rv * 0.7;
@@ -2231,7 +2248,10 @@ renderer.setAnimationLoop(() => { try {
     recordTraceSample(dt);               // 本圈轨迹采样(0.1s)
     updateLapUI();                       // 圈数牌(官方 lapinfo 样式)
     // AI 车手: 玩家起步瞬间同步出发
-    if (!race.started && drive.speed > 1) race.started = true;
+    if (!race.started && drive.speed > 1) {
+      race.started = true;
+      race.startedAtMs = performance.now();
+    }
     updateAIs(dt);
     let snapped = false;
     if (drive.airY < 0.9) {
