@@ -996,7 +996,9 @@ function recordTraceSample(dt) {
   const t = race.trace, p = kartRoot.position, D = drive.drift;
   t.x.push(+p.x.toFixed(2)); t.z.push(+p.z.toFixed(2));
   t.h.push(+drive.heading.toFixed(3)); t.v.push(+drive.speed.toFixed(2));
-  t.s.push(D.phase !== 'none' ? D.phase[0] : (drive.boost ? 'b' : '-'));
+  // 状态通道: 漂移阶段首字母 / 大喷B(耗槽) / 小喷b(不占槽) / 无-
+  t.s.push(D.phase !== 'none' ? D.phase[0]
+    : (drive.state === 3 ? 'B' : drive.state === 2 ? 'b' : '-'));
   t.g.push(Math.round(drive.gauge + D.pending));
 }
 
@@ -1182,18 +1184,20 @@ async function addAI() {
           return f;
         });
     }
-    // 轮胎印: 单条带(漂移样本落印)
+    // 轮胎印: 左右后轮双细条(与玩家 dropSkid 同款式)
     {
-      const g = new THREE.BufferGeometry();
-      const pos = new Float32Array(400 * 6 * 3);
-      g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
-      g.setDrawRange(0, 0);
-      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
-        color: 0x181818, transparent: true, opacity: 0.4, depthWrite: false,
-        side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
-      m.frustumCulled = false;
-      scene.add(m);
-      ai.skid = { pos, geo: g, mesh: m, head: 0, last: null };
+      ai.skids = [0, 1].map(() => {
+        const g = new THREE.BufferGeometry();
+        const pos = new Float32Array(400 * 6 * 3);
+        g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+        g.setDrawRange(0, 0);
+        const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+          color: 0x181818, transparent: true, opacity: 0.4, depthWrite: false,
+          side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+        m.frustumCulled = false;
+        scene.add(m);
+        return { pos, geo: g, mesh: m, head: 0, last: null };
+      });
     }
     aiList.push(ai);
     resetAllToGrid();
@@ -1209,8 +1213,7 @@ function removeAI() {
   if (spectate === ai) spectate = null;   // 观战对象被移除 -> 退回玩家视角
   aiStopSounds(ai);
   scene.remove(ai.root);
-  scene.remove(ai.skid.mesh);
-  ai.skid.geo.dispose();
+  for (const s of ai.skids) { scene.remove(s.mesh); s.geo.dispose(); }
   ai.root.traverse(o => { if (o.isMesh && o.geometry) o.geometry.dispose(); });
   updateAiHud();
 }
@@ -1286,56 +1289,34 @@ function aiNearestTrace(ai) {
   }
   return best;
 }
-// AI 轮胎印落印(单条带, 后轮中心连线)
+// AI 轮胎印落印(左右后轮双细条, 玩家 dropSkid 的 AI 版)
 function dropAiSkid(ai) {
-  const s = ai.skid;
-  if (Math.abs(ai.speed) < 2) { s.last = null; return; }
   const fx = Math.sin(ai.heading), fz = Math.cos(ai.heading);
-  const wx = ai.x - fx * 0.5, wz = ai.z - fz * 0.5;
-  const y = ai.y + 0.02;
-  if (s.last) {
-    const dx = wx - s.last.x, dz = wz - s.last.z;
-    const len = Math.hypot(dx, dz);
-    if (len > 0.05 && len < 2) {
-      const nx = -dz / len * 0.2, nz = dx / len * 0.2;
-      const p = s.pos, i = (s.head % 400) * 18;
-      p[i]   = s.last.x - nx; p[i+1]  = s.last.y; p[i+2]  = s.last.z - nz;
-      p[i+3] = s.last.x + nx; p[i+4]  = s.last.y; p[i+5]  = s.last.z + nz;
-      p[i+6] = wx - nx;       p[i+7]  = y;        p[i+8]  = wz - nz;
-      p[i+9] = s.last.x + nx; p[i+10] = s.last.y; p[i+11] = s.last.z + nz;
-      p[i+12]= wx - nx;       p[i+13] = y;        p[i+14] = wz - nz;
-      p[i+15]= wx + nx;       p[i+16] = y;        p[i+17] = wz + nz;
-      s.head++;
-      s.geo.setDrawRange(0, Math.min(s.head, 400) * 6);
-      s.geo.attributes.position.needsUpdate = true;
-    } else if (len >= 2) s.last = null;
+  for (let w = 0; w < 2; w++) {
+    const s = ai.skids[w], side = w === 0 ? 1 : -1;
+    const wx = ai.x - fx * 0.5 + fz * 0.42 * side;
+    const wz = ai.z - fz * 0.5 - fx * 0.42 * side;
+    if (Math.abs(ai.speed) < 2) { s.last = null; continue; }
+    const y = ai.y + 0.02;
+    if (s.last) {
+      const dx = wx - s.last.x, dz = wz - s.last.z;
+      const len = Math.hypot(dx, dz);
+      if (len > 0.05 && len < 2) {
+        const nx = -dz / len * 0.08, nz = dx / len * 0.08;   // 条宽 0.16
+        const p = s.pos, i = (s.head % 400) * 18;
+        p[i]   = s.last.x - nx; p[i+1]  = s.last.y; p[i+2]  = s.last.z - nz;
+        p[i+3] = s.last.x + nx; p[i+4]  = s.last.y; p[i+5]  = s.last.z + nz;
+        p[i+6] = wx - nx;       p[i+7]  = y;        p[i+8]  = wz - nz;
+        p[i+9] = s.last.x + nx; p[i+10] = s.last.y; p[i+11] = s.last.z + nz;
+        p[i+12]= wx - nx;       p[i+13] = y;        p[i+14] = wz - nz;
+        p[i+15]= wx + nx;       p[i+16] = y;        p[i+17] = wz + nz;
+        s.head++;
+        s.geo.setDrawRange(0, Math.min(s.head, 400) * 6);
+        s.geo.attributes.position.needsUpdate = true;
+      } else if (len >= 2) s.last = null;
+    }
+    s.last = { x: wx, z: wz, y };
   }
-  s.last = { x: wx, z: wz, y };
-}
-// AI 完成一圈: 录制轨迹 vs 现有参考 —— 更快则替换(淘汰慢路径);
-// 玩家最快圈比自己参考快 => 改学玩家(结合玩家最佳水平)
-function aiFinishLap(ai, lapMs) {
-  const t = ai.buf;
-  ai.buf = null;
-  if (!t || t.x.length < 10 || lapMs < 5000) return;
-  // 圈次入历史(排行榜弹窗展示用)
-  race.aiLaps.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
-                     ms: Math.round(lapMs), ts: Date.now() });
-  if (race.aiLaps.length > 50) race.aiLaps.shift();
-  try { localStorage.setItem('kartemu_ailaps_v1', JSON.stringify(race.aiLaps)); } catch (e) {}
-  const improved = lapMs < (ai.bestMs || Infinity);
-  if (improved) {
-    const cum = [0];
-    for (let i = 1; i < t.x.length; i++)
-      cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
-    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total: cum[cum.length - 1] } };
-    ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
-    ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
-  }
-  // 玩家跑出更快圈(非黑名单跑法) => 改学玩家
-  const learn = race.records.find(r => !aiBanned.has(r));
-  if (learn && learn.ms < ai.rec.ms) { ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; }
-  updateAiHud();
 }
 function updateAIs(dt) {
   if (!aiList.length) return;
@@ -1474,14 +1455,15 @@ function updateAIs(dt) {
       ai.stateMs -= dt * 1000;
       if (ai.stateMs <= 0) ai.state = 0;
     }
-    if (t.s && t.s[idx] === 'b' && ai.state === 0) {
-      if (ai.slots[0] === 6) {
-        // 有 N2O 槽: 消耗槽位放大喷(与玩家 Ctrl 同规则)
+    if (t.s && ai.state === 0) {
+      const sSamp = t.s[idx];
+      if (sSamp === 'B' && ai.slots[0] === 6) {
+        // 大喷样本且有 N2O 槽: 消耗槽位放大喷(与玩家 Ctrl 同规则)
         ai.slots.shift(); ai.slots.push(-1);
         ai.state = 3; ai.stateMs = 3000;
         sfxPlay('booster', { volume: aiVol(ai.x, ai.z) * 0.9 });   // 距离衰减喷气声
-      } else {
-        // 无槽: 按小喷处理(官方 B50 尾窗小喷不占槽位, 与玩家连喷同规则)
+      } else if (sSamp === 'b' || (sSamp === 'B' && ai.slots[0] !== 6)) {
+        // 小喷样本(或没槽的大喷降级): 小喷不占槽位, 与玩家连喷同规则
         ai.boostT = Math.max(ai.boostT || 0, 0.35);
       }
     }
@@ -1506,7 +1488,7 @@ function updateAIs(dt) {
     ai.x += Math.sin(ai.velDir) * ai.speed * dt;
     ai.z += Math.cos(ai.velDir) * ai.speed * dt;
     if (driftSamp) dropAiSkid(ai);
-    else ai.skid.last = null;
+    else for (const s of ai.skids) s.last = null;
     // 围栏夹回(不许穿墙)
     {
       const rd = routeDist(ai.x, ai.z, ai.hintFr, ai.y);
@@ -1520,17 +1502,25 @@ function updateAIs(dt) {
       }
     }
     ai.hintFr = routeNearest(ai.x, ai.z, ai.hintFr, ai.y);
-    ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);
+    {
+      // 坡道平滑: 最近段在坡道上翻转时 routeGroundY 逐帧突跳 => 模型抖动
+      // (玩家 y 由自身连续积分驱动无此问题)。AI 对 y 做低通滤波跟随。
+      const gy = routeGroundY(ai.x, ai.z, ai.hintFr);
+      ai.y += (gy - ai.y) * Math.min(1, 12 * dt);
+    }
     ai.root.position.set(ai.x, ai.y, ai.z);
     ai.root.rotation.y = ai.heading;
     ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
     ai.mixer.update(dt);
     // 喷火: 大喷(槽位)与小喷(起步/连喷)状态均可见 —— 与玩家同规则
     const firing = ai.state !== 0 || ai.boostT > 0;
+    const big = ai.state === 3;
     ai.flames.forEach((f, i) => {
       f.visible = firing;
       if (firing) {
-        const len = f.userData.baseLen * (0.82 + 0.3 * Math.abs(Math.sin(drive.time * 23 + i * 1.7)));
+        // 小喷火焰只有大喷的 55% 长, 视觉可区分
+        const len = f.userData.baseLen * (big ? 1 : 0.55)
+          * (0.82 + 0.3 * Math.abs(Math.sin(drive.time * 23 + i * 1.7)));
         f.scale.set(1, len / f.userData.baseLen, 1);
       }
     });
