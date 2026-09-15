@@ -2311,6 +2311,7 @@ renderer.setAnimationLoop(() => { try {
   if (kartRoot) {
     const p = kartRoot.position;
     // 围栏碰撞: 车到中心线折线的垂直距离(routeDist)跨越 路缘+0.4 即拦; 跳起可越
+    const prevHint = drive.routeHint;
     const rd = routeDist(p.x, p.z, drive.routeHint, p.y);
     drive.routeHint = rd.i;
     updateLapCross(rd.i, drive.speed);   // 过线检测/圈计时(正向冲线即开 lap1)
@@ -2330,8 +2331,11 @@ renderer.setAnimationLoop(() => { try {
     if (drive.airY < 0.9) {
       // 前后帧都对"当前最近路段"测量 —— 此前 dPrev 用旧参照, 弯道/近路段区域参照跳变
       // 会产生假穿越 => 路中凭空弹墙(空气墙)
+      // 折叠路段参照翻转防护: 单帧最近段跳变 >5 帧(合法移动每帧 ≤1 帧) =
+      // routeNearest 翻到了折叠的另一段, 本帧距离参照不可信, 跳过围栏判定
+      const frDiff = Math.min(Math.abs(rd.i - prevHint), FR.length - Math.abs(rd.i - prevHint));
       const dNow = rd.dist, dPrev = distToSeg(drive.prevX, drive.prevZ, rd.i);
-      if (Number.isFinite(dPrev) && (dNow > ROAD_HALF + 0.4) !== (dPrev > ROAD_HALF + 0.4)) {
+      if (frDiff <= 5 && Number.isFinite(dPrev) && (dNow > ROAD_HALF + 0.4) !== (dPrev > ROAD_HALF + 0.4)) {
         p.x = drive.prevX; p.z = drive.prevZ;
         bounceVel(-0.3);
         snapped = true;
