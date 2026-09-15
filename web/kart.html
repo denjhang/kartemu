@@ -862,8 +862,12 @@ function resetLapProgress() {
     ai.speed = 0; ai.steer = 0;
     ai.heading = ai.velDir = SPAWN.heading;
     ai.x = ai.homeX; ai.z = ai.homeZ;
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.hintFr = 0; ai.lap = 0;
+    ai.hintFr = routeNearest(ai.x, ai.z, -1);
+    ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
+    // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
+    ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
   updateLapUI();
 }
