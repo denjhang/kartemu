@@ -598,7 +598,10 @@ function dropSkid() {
 }
 
 // 出生点/朝向 = 官方路线首帧
-const SPAWN = { x: FR[0].p[0], z: FR[0].p[2], heading: Math.atan2(FR[0].f[0], FR[0].f[2]) };
+// 出生点 = 起点线(FR[0])后方 3 帧(30u): 车停在起点线之后, 正向起步即冲线
+// —— 出生在线上时路线帧号 0->1 无环回跨越, 过线检测永远不触发(按R后冲线无lap的根因)
+const SPAWN_FR = FR.length - 3;
+const SPAWN = { x: FR[SPAWN_FR].p[0], z: FR[SPAWN_FR].p[2], heading: Math.atan2(FR[SPAWN_FR].f[0], FR[SPAWN_FR].f[2]) };
 // 起点门架(视觉地标)
 {
   const f = FR[4], r = latRight(f.f);
