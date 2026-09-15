@@ -185,7 +185,7 @@ window.__cam = camera; window.__controls = controls; window.__scene = scene;
 // ---- 视角选择: 各模式只驱动 controls.target(注视点), 机位始终可鼠标调整 ----
 let camMode = 'follow';
 // 跟随模式: 相机锁定车头方向(原版语义), 鼠标拖动只改相对偏移(相对车尾的方位角/俯仰/距离)
-const followCam = { yawOff: 0, pitch: 0.38, dist: 7.5 };
+const followCam = { yawOff: 0, pitch: 0.38, dist: 10.64 };   // 用户调定的默认跟随机位
 let followDrag = null;
 renderer.domElement.addEventListener('mousedown', e => {
   if (camMode === 'follow') followDrag = { x: e.clientX, y: e.clientY };
@@ -699,17 +699,7 @@ const keys = {};
 addEventListener('keydown', e => {
   keys[e.key] = true;
   if (e.key.startsWith('Arrow') || e.key === 'Control' || e.key === ' ') e.preventDefault();
-  if (e.key === 'r' || e.key === 'R') {
-    if (kartRoot) {
-      kartRoot.position.set(SPAWN.x, 0, SPAWN.z);
-      kartRoot.rotation.y = SPAWN.heading;
-      drive.heading = drive.velDir = SPAWN.heading; drive.speed = 0; drive.steer = 0; drive.vy = 0; drive.airY = 0;
-      drive.routeHint = -1; drive.prevLat = 0;
-      drive.prevX = SPAWN.x; drive.prevZ = SPAWN.z;
-      window.__balloonPos && window.__balloonPos.set(0, 1.15, 1.8);
-      window.__balloonVel && window.__balloonVel.set(0, 0, 0);
-    }
-  }
+  if (e.key === 'r' || e.key === 'R') respawnToSpawn();
 });
 addEventListener('keyup', e => { keys[e.key] = false; });
 // 焦点丢失(alt-tab/点击外部)时 keyup 丢失 -> 残留按键卡死方向, 失焦即清空
@@ -732,6 +722,9 @@ const drive = { speed: 0, steer: 0, heading: 0, boost: false, crashUntil: 0, tim
   gauge: 0, slots: [-1, -1], item: 0,   // item: 道具槽图标 id(0=空; 道具系统未接入, 官方空槽即空相框)
   state: 0, stateMs: 0, tailMs: 0 };
 window.__drive = drive;   // 调试句柄
+window.__dbgCam = () => ({ cam: camera.position.toArray(), tgt: controls.target.toArray(),
+  kart: kartRoot ? kartRoot.position.toArray() : null, heading: drive.heading, mode: camMode,
+  followCam: { ...followCam } });   // 视角调试句柄
 window.__drive = drive;
 window.__colliders = solidColliders;
 
@@ -1040,6 +1033,10 @@ Promise.all([
   camera.position.set(ctr.x, ctr.y + 3.5, ctr.z - 9);
   camera.lookAt(ctr);
   applyState(loadState());   // 有存档则恢复位置/视角(须在初始机位之后)
+  if (!loadState()) {        // 首次进入(无存档): 自动回出生点
+    window.respawnToSpawn && window.respawnToSpawn();
+    localStorage.setItem('kartemu_save_v2', JSON.stringify({ firstBoot: true }));
+  }
   // 配置持久化: 模型加载后重新应用 开关可见性(模块阶段 parts 未就绪, 勾选只存了状态)
   try {
     const c = JSON.parse(localStorage.getItem(CFG_KEY));
@@ -1524,6 +1521,18 @@ renderer.setAnimationLoop(() => { try {
     }
     drive.tailMs = Math.max(0, drive.tailMs - dt * 1000);
   }
+  // 回出生点(R 键与首次进入共用)
+  window.respawnToSpawn = function () {
+    if (!kartRoot) return;
+    kartRoot.position.set(SPAWN.x, 0, SPAWN.z);
+    kartRoot.rotation.y = SPAWN.heading;
+    drive.heading = drive.velDir = SPAWN.heading; drive.speed = 0; drive.steer = 0;
+    drive.vy = 0; drive.airY = 0; drive.yawRate = 0;
+    drive.routeHint = -1; drive.prevLat = 0;
+    drive.prevX = SPAWN.x; drive.prevZ = SPAWN.z;
+    window.__balloonPos && window.__balloonPos.set(0, 1.15, 1.8);
+    window.__balloonVel && window.__balloonVel.set(0, 0, 0);
+  };
     const steerTarget = left ? 1 : right ? -1 : 0;
   drive.steer += (steerTarget - drive.steer) * Math.min(1, 8 * dt);
   // 转向力模型: 仅抓地时运行; 漂移/滑行期横摆由启发式独占 ——
