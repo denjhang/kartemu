@@ -833,6 +833,7 @@ function updateLapUI() {
 function resetLapProgress() {
   race.lap = 0; race.lapStartMs = null; race.trace = null; race.prevFr = -1;
   race.cp = 0;
+  race.launchReady = true;   // 起步小喷就绪(R/回起点后首次踩油门触发)
   updateLapUI();
 }
 document.getElementById('lapClear').onclick = () => {
@@ -1173,6 +1174,10 @@ function aiFinishLap(ai, lapMs) {
 }
 function updateAIs(dt) {
   if (!aiList.length) return;
+  // 起步瞬间: 全体 AI 与玩家同享起步小喷(0.5s)
+  if (race.started && !updateAIs.prevStarted)
+    for (const ai of aiList) ai.boostT = 0.5;
+  updateAIs.prevStarted = race.started;
   if (!aiAvoidList)
     aiAvoidList = solidColliders.concat(obstacles.map(o => ({ x: o.position.x, z: o.position.z, r: 1.2 })));
   const aiTraffic = [];
@@ -1225,18 +1230,8 @@ function updateAIs(dt) {
     const steerTgt = Math.max(-1, Math.min(1, diff * 2.0 + avoid));
     ai.steer += (steerTgt - ai.steer) * Math.min(1, 8 * dt);
     const spd = Math.abs(ai.speed);
-    // 转头速率上限 1.8 rad/s: 玩家记录的急弯(漂移过弯)需要 ~1.2+, 旧值 0.61
-    // 物理上转不过来 => 弯中外抛撞围栏(用户实测"一漂移就撞墙"根因)
-    ai.heading += ai.steer * 1.8 * Math.min(1, spd / 8) * dt;
-    // 弯道限速: 按前方轨迹曲率折算安全速度(玩家漂移过弯也在减速,
-    // AI 转向能力有限, 必须按曲率再压一档防外抛)
-    let vCorner = Infinity;
-    {
-      let dh = (t.h[li] || 0) - (t.h[idx] || 0);
-      dh = Math.abs(((dh % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-      const arc = Math.max(1, (t.cum[li] - sHere) || look);
-      if (dh > 0.03) vCorner = Math.sqrt(9 * (arc / dh));   // 向心加速度 9 m/s²
-    }
+    // 转头速率上限 2.5 rad/s: 足够复刻玩家漂移过弯的角速度(急弯 ~1.2+)
+    ai.heading += ai.steer * 2.5 * Math.min(1, spd / 8) * dt;
     // 跟车刹车(前车锥内保车距, 防持续追尾抖动)
     let vCap = Infinity;
     for (const b of aiTraffic) {
@@ -1247,13 +1242,15 @@ function updateAIs(dt) {
       const fwd = (bx * Math.sin(ai.heading) + bz * Math.cos(ai.heading)) / bd;
       if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
     }
-    const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]), vCorner, vCap));
+    // 速度 = 记录曲线完整复刻(无任何削弱) + 起步小喷窗口加成
+    const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
+    if (ai.boostT > 0) ai.boostT -= dt;
     let dv = vTgt - ai.speed;
     dv = Math.max(-OFFICIAL.gripBrake / OFFICIAL.mass, Math.min(OFFICIAL.forwardAccel / OFFICIAL.mass, dv * 2));
     ai.speed = Math.max(0, ai.speed + dv * dt);
-    // 漂移样本: 轮胎印可见; 抓地只轻微降低(此前 2.2 让 AI 弯中大侧滑外抛撞墙)
+    // 漂移样本只用于轮胎印与录制(轨迹/漂移/配置全部如实学习, 不做任何削弱)
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
-    const grip = driftSamp ? 5.5 : (Math.abs(diff) > 0.35 ? 6 : 9);
+    const grip = 9;
     ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
     ai.x += Math.sin(ai.velDir) * ai.speed * dt;
     ai.z += Math.cos(ai.velDir) * ai.speed * dt;
@@ -1855,6 +1852,14 @@ renderer.setAnimationLoop(() => { try {
   const accel = 6, maxSpeed = 9, boostMax = 20, steerRate = 3;
   const up = keys['ArrowUp'] || keys['w'], down = keys['ArrowDown'] || keys['s'];
   const left = keys['ArrowLeft'] || keys['a'], right = keys['ArrowRight'] || keys['d'];
+  // 起步小喷(官方 start booster 语义简化): R/回起点后静止时首次踩油门 = 小喷 0.5s
+  if (race.launchReady && up && Math.abs(drive.speed) < 1.5) {
+    race.launchReady = false;
+    drive.state = 2;
+    drive.stateMs = drive.driftMode === 'v2' ? 350 : 500;
+    drive.tailMs = 0;
+    sfxPlay('boosterDrift', { volume: 0.9 });
+  }
   drive.boost = drive.state !== 0 && drive.speed > 0.5;   // 喷气中(供火焰/速度表灯)
   const drifting = drive.drift.phase === 'trigger' || drive.drift.phase === 'active' || drive.drift.phase === 'decay';
   // 官方物理: kartspec id=1(cotton1) 真实数值 —— 力/质量 + 二次阻力, 无硬顶
