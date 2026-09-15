@@ -1131,17 +1131,23 @@ function updateRankUI() {
   const el = document.getElementById('lapRank');
   if (!el || !kartRoot) return;
   const N = FR.length;
-  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N }];
-  for (const ai of aiList)
+  // 喷气状态公示(官方排名牌语义: 防作弊/公开透明): 大喷=消耗N2O槽, 小喷=起步/连喷
+  const pState = drive.state === 3 ? '大喷' : drive.state === 2 ? '小喷' : '';
+  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N, st: pState }];
+  for (const ai of aiList) {
+    const st = ai.state === 3 ? '大喷' : ai.boostT > 0 ? '小喷' : '';
     list.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
-                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0) });
+                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0), st });
+  }
   list.sort((a, b) => b.prog - a.prog);
   const myRank = list.findIndex(e => e.name === '你') + 1;
   el.style.display = race.started || race.lap > 0 ? 'block' : 'none';
   document.getElementById('rankPos').textContent = myRank;
   document.getElementById('rankTotal').textContent = ' / ' + list.length;
   document.getElementById('rankList').innerHTML = list
-    .map((e, i) => `<div><span style="color:${e.col}">●</span> ${i + 1}. ${e.name}</div>`).join('');
+    .map((e, i) => `<div><span style="color:${e.col}">●</span> ${i + 1}. ${e.name}` +
+      (e.st ? ` <span style="color:${e.st === '大喷' ? '#ff5533' : '#ffd200'}">${e.st}</span>` : '') + `</div>`)
+    .join('');
 }
 
 // AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
@@ -1216,8 +1222,8 @@ function updateAIs(dt) {
   updateAIs.prevStarted = race.started;
   if (!aiAvoidList)
     aiAvoidList = solidColliders.concat(obstacles.map(o => ({ x: o.position.x, z: o.position.z, r: 1.2 })));
-  // 起步礼仪期(2.5s): AI 不许顶撞玩家 —— 近身只让 AI 减速, 碰撞分离只推 AI
-  const grace = race.started && performance.now() - (race.startedAtMs || 0) < 2500;
+  // 起步礼仪期(2s): 禁止一切互相碰撞 —— 超车自由, 但不能撞(官方起步礼仪语义)
+  const grace = race.started && performance.now() - (race.startedAtMs || 0) < 2000;
   const aiTraffic = [];
   if (kartRoot) aiTraffic.push({ x: kartRoot.position.x, z: kartRoot.position.z, v: Math.abs(drive.speed), player: true });
   for (const o of aiList) aiTraffic.push({ x: o.x, z: o.z, v: o.speed });
@@ -1278,11 +1284,7 @@ function updateAIs(dt) {
       const bd = Math.hypot(bx, bz);
       if (bd < 0.1 || bd > 9) continue;
       const fwd = (bx * Math.sin(ai.heading) + bz * Math.cos(ai.heading)) / bd;
-      if (fwd > 0.7) {
-        let cap = b.v + (bd - 2.4) * 2.5;
-        if (grace && b.player) cap = Math.min(cap, b.v + 0.5);   // 礼仪期: 不超玩家车
-        vCap = Math.min(vCap, cap);
-      }
+      if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
     }
     // 速度 = 记录曲线完整复刻(无任何削弱) + 起步小喷窗口加成
     const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
@@ -1373,23 +1375,13 @@ function updateAIs(dt) {
   const bodies = [];
   if (kartRoot) bodies.push({ x: kartRoot.position.x, z: kartRoot.position.z, vx: Math.sin(drive.velDir) * drive.speed, vz: Math.cos(drive.velDir) * drive.speed, player: true });
   for (const ai of aiList) bodies.push({ x: ai.x, z: ai.z, vx: Math.sin(ai.velDir) * ai.speed, vz: Math.cos(ai.velDir) * ai.speed, ai, self: ai });
-  for (let i = 0; i < bodies.length; i++)
+  if (!grace) for (let i = 0; i < bodies.length; i++)
     for (let j = i + 1; j < bodies.length; j++) {
       const A = bodies[i], B = bodies[j];
       const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz);
       if (d >= AI_RADIUS * 2 || d < 1e-4) continue;
       const nx = dx / d, nz = dz / d, push = AI_RADIUS * 2 - d;
       const withPlayer = A.player || B.player;
-      if (withPlayer && grace) {
-        // 礼仪期: 玩家位置与速度完全不动, AI 全额退让 + 减速
-        const P = A.player ? A : B, Q = A.player ? B : A;
-        const sn = P.player ? 1 : -1;              // 从玩家指向 AI 的方向
-        Q.x += sn * nx * push; Q.z += sn * nz * push;
-        Q.ai.speed *= 0.6;
-        continue;
-      }
-      // 速度优势: 谁快谁占优 —— 分离量与动量损失按速度加权
-      // (慢的一方被推得更远、掉速更多; 快的一方几乎无损)
       const va = Math.hypot(A.vx, A.vz), vb = Math.hypot(B.vx, B.vz);
       const wA = vb / (va + vb + 0.01), wB = 1 - wA;   // wA = A 承担比例(越慢越大)
       A.x -= nx * push * wA; A.z -= nz * push * wA;
