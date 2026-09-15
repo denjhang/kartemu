@@ -88,6 +88,18 @@
   </div>
   <div id="itemSlot"><i class="icon"></i></div>
   <div id="boostGauge"><i class="fill"></i><i class="marker"></i><i class="fullov"></i></div>
+  <!-- 圈数牌(官方 TimeAttack lapinfo: myLap/totalLap + timeinfo/bestinfo, deob vT L13177/dT L13085)
+       顶部居中黑色半透明板 + 大号黄色当前圈数; 无圈数上限 -> 只显示当前圈 + 本圈用时 + 最快圈 -->
+  <div id="lapinfo" style="position:fixed; left:50%; top:10px; transform:translateX(-50%);
+       min-width:150px; padding:4px 14px 6px; background:rgba(8,12,20,.62); border-radius:8px;
+       text-align:center; user-select:none; pointer-events:none; display:none;">
+    <div style="font:bold 30px/1.1 monospace; color:#ffd200; text-shadow:0 1px 3px #000;">
+      <span id="lapCur">1</span></div>
+    <div style="font:11px monospace; color:#cde; text-shadow:0 0 3px #000; margin-top:2px;">
+      LAP <span id="lapTime">0:00.000</span></div>
+    <div style="font:11px monospace; color:#9fd; text-shadow:0 0 3px #000;">
+      BEST <span id="lapBest">--:--.---</span></div>
+  </div>
   <canvas id="minimap" width="220" height="150" style="position:fixed; right:12px; top:12px; background:rgba(10,14,20,.55); user-select:none; pointer-events:none;"></canvas>
   <div id="minimapCoord" style="position:fixed; right:12px; top:166px; width:220px; text-align:right; color:#cde; font:11px monospace; text-shadow:0 0 4px #000; user-select:none; pointer-events:auto; cursor:text;" title="双击输入坐标瞬移">坐标加载中…</div>
   <input id="minimapInput" style="position:fixed; right:12px; top:164px; width:220px; display:none; color:#fff; background:#1a2230; border:1px solid #4a5a7a; font:12px monospace; text-align:right;" placeholder="X, Z">
@@ -146,7 +158,6 @@
       <option value="f10">f10 站立 2.0s</option>
       <option value="f11">f11 走路 0.67s</option>
     </select></label>
-  <div id="lapRec" style="color:#ffd200">圈 -- · 本圈 -- · 最快 -- · 记录 0 条</div>
   <div style="color:#9ab">↑↓ 油门/倒车 · ←→ 转向 · Ctrl 喷火(N2O) · R 回出生点</div>
   </div>
 </div>
@@ -757,16 +768,20 @@ const fmtMs = ms => {
   const m = Math.floor(ms / 60000), s = Math.floor(ms / 1000) % 60, mil = Math.floor(ms % 1000);
   return `${m}:${String(s).padStart(2, '0')}.${String(mil).padStart(3, '0')}`;
 };
-function refreshLapHud() {
-  const el = document.getElementById('lapRec');
-  if (!el) return;
-  const cur = race.lapStartMs === null ? '--' : fmtMs(performance.now() - race.lapStartMs);
-  el.textContent = `圈 ${race.lap} · 本圈 ${cur} · 最快 ${fmtMs(race.bestMs)} · 记录 ${race.records.length} 条`;
+const lapinfoEl = document.getElementById('lapinfo');
+const lapCurEl = document.getElementById('lapCur');
+const lapTimeEl = document.getElementById('lapTime');
+const lapBestEl = document.getElementById('lapBest');
+function updateLapUI() {
+  lapinfoEl.style.display = race.lap > 0 ? 'block' : 'none';
+  lapCurEl.textContent = Math.max(1, race.lap);
+  lapTimeEl.textContent = race.lapStartMs === null ? '0:00.000'
+    : fmtMs(performance.now() - race.lapStartMs);
+  lapBestEl.textContent = fmtMs(race.bestMs);
 }
-setInterval(refreshLapHud, 1000);
 function resetLapProgress() {
   race.lap = 0; race.lapStartMs = null; race.trace = null; race.prevFr = -1;
-  refreshLapHud();
+  updateLapUI();
 }
 window.__race = race;   // 调试句柄
 window.__FR = FR;       // 调试句柄
@@ -778,7 +793,7 @@ function updateLapCross(frIdx, speed) {
     if (p > 0.75 && c < 0.25) onLapCross();
     else if (p < 0.25 && c > 0.75 && race.lap > 0) {
       race.lap--; race.lapStartMs = null; race.trace = null;
-      refreshLapHud();
+      updateLapUI();
     }
   }
   race.prevFr = frIdx;
@@ -809,7 +824,7 @@ function commitLap(lapMs) {
              cum, total: cum[cum.length - 1] } });
   race.crashN = 0;
   saveLaps();
-  refreshLapHud();
+  updateLapUI();
 }
 // 轨迹采样(0.1s): 位置/车头/速度 + 状态通道(漂移阶段首字母/喷气b/-) + 集气值
 function recordTraceSample(dt) {
@@ -1701,6 +1716,7 @@ renderer.setAnimationLoop(() => { try {
     drive.routeHint = rd.i;
     updateLapCross(rd.i, drive.speed);   // 过线检测/圈计时(正向冲线即开 lap1)
     recordTraceSample(dt);               // 本圈轨迹采样(0.1s)
+    updateLapUI();                       // 圈数牌(官方 lapinfo 样式)
     let snapped = false;
     if (drive.airY < 0.9) {
       // 前后帧都对"当前最近路段"测量 —— 此前 dPrev 用旧参照, 弯道/近路段区域参照跳变
