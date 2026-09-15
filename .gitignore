@@ -54,3 +54,10 @@ reference/
 # 临时测试产物
 web/_tmp/
 /*.png
+mirror2/
+node_modules/
+deb_new*.js
+deob_new*.js
+string_table_new.json
+_chrome_test_profile/
+_tbl_*.json

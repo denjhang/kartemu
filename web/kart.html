@@ -146,6 +146,7 @@
       <option value="f10">f10 站立 2.0s</option>
       <option value="f11">f11 走路 0.67s</option>
     </select></label>
+  <div id="lapRec" style="color:#ffd200">圈 -- · 本圈 -- · 最快 -- · 记录 0 条</div>
   <div style="color:#9ab">↑↓ 油门/倒车 · ←→ 转向 · Ctrl 喷火(N2O) · R 回出生点</div>
   </div>
 </div>
@@ -332,6 +333,7 @@ function mmTeleportCommit() {
       drive.routeHint = -1;                    // 重新全局搜索最近路段
       drive.prevX = v[0]; drive.prevZ = v[1];  // 防传送后误判围栏跨越
       drive.velDir = drive.heading;
+      resetLapProgress();                      // 防传送跨越 75%->25% 被误判为过线
     }
   }
   mmInput.style.display = 'none';
@@ -727,6 +729,100 @@ window.__dbgCam = () => ({ cam: camera.position.toArray(), tgt: controls.target.
   followCam: { ...followCam } });   // 视角调试句柄
 window.__drive = drive;
 window.__colliders = solidColliders;
+
+// =====================================================================
+// 每圈轨迹记录(官方 updateLapTiming 语义, deob L29747):
+// 正向冲过起点 = 立即开始 lap1 计时(首过线只开表); 之后每次冲线落一条
+// 完整记录 { 圈时 ms, 参数快照 cfg, 碰撞数, 轨迹 x/z/h/v/s/g }。
+// 轨迹 0.1s 采样: 位置/车头/速度/漂移阶段(trigger/active/decay/喷气b) + 集气。
+// 注意: HUD 不做每帧 DOM 刷新(上一版抖动嫌疑), 状态行 1Hz 刷新。
+// =====================================================================
+const LAPS_KEY = 'kartemu_laps_v1';
+const race = {
+  lap: 0, lapStartMs: null, bestMs: 0, records: [],
+  trace: null, recAcc: 0, prevFr: -1, crashN: 0,
+};
+try {
+  const s = JSON.parse(localStorage.getItem(LAPS_KEY));
+  if (s && Array.isArray(s.records)) { race.records = s.records; race.bestMs = s.bestMs || 0; }
+} catch (e) {}
+function saveLaps() {
+  race.records.sort((a, b) => a.ms - b.ms);
+  race.records = race.records.slice(0, 8);   // 只保留最快 8 条
+  try { localStorage.setItem(LAPS_KEY, JSON.stringify(
+    { bestMs: race.bestMs, records: race.records })); } catch (e) {}
+}
+const fmtMs = ms => {
+  if (!ms || ms <= 0) return '--:--.---';
+  const m = Math.floor(ms / 60000), s = Math.floor(ms / 1000) % 60, mil = Math.floor(ms % 1000);
+  return `${m}:${String(s).padStart(2, '0')}.${String(mil).padStart(3, '0')}`;
+};
+function refreshLapHud() {
+  const el = document.getElementById('lapRec');
+  if (!el) return;
+  const cur = race.lapStartMs === null ? '--' : fmtMs(performance.now() - race.lapStartMs);
+  el.textContent = `圈 ${race.lap} · 本圈 ${cur} · 最快 ${fmtMs(race.bestMs)} · 记录 ${race.records.length} 条`;
+}
+setInterval(refreshLapHud, 1000);
+function resetLapProgress() {
+  race.lap = 0; race.lapStartMs = null; race.trace = null; race.prevFr = -1;
+  refreshLapHud();
+}
+window.__race = race;   // 调试句柄
+window.__FR = FR;       // 调试句柄
+// 过线检测: 路线帧号 75%->25% 正穿(速度>0) = 冲线; 反穿撤一圈
+function updateLapCross(frIdx, speed) {
+  const N = FR.length;
+  if (race.prevFr >= 0 && speed > 0.5) {
+    const p = race.prevFr / N, c = frIdx / N;
+    if (p > 0.75 && c < 0.25) onLapCross();
+    else if (p < 0.25 && c > 0.75 && race.lap > 0) {
+      race.lap--; race.lapStartMs = null; race.trace = null;
+      refreshLapHud();
+    }
+  }
+  race.prevFr = frIdx;
+}
+function onLapCross() {
+  const now = performance.now();
+  if (race.lapStartMs !== null) {          // lap1 之后的每次冲线 = 完成一圈
+    const lapMs = now - race.lapStartMs;
+    if (race.trace && race.trace.x.length > 10) commitLap(lapMs);
+    if (race.bestMs === 0 || lapMs < race.bestMs) race.bestMs = lapMs;
+  }
+  race.lap++;                              // 正向冲线即刻开始 lap1 计时
+  race.lapStartMs = now;
+  race.trace = { x: [], z: [], h: [], v: [], s: [], g: [] };
+  race.recAcc = 0;
+}
+function commitLap(lapMs) {
+  const t = race.trace;
+  const cum = [0];
+  for (let i = 1; i < t.x.length; i++)
+    cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
+  race.records.push({ ms: Math.round(lapMs), ts: Date.now(),
+    meta: { cfg: { model: drive.model, driftMode: drive.driftMode, driftSens: drive.driftSens,
+                   steerSens: drive.steerSens, miniBoost: drive.miniBoost, miniExit: drive.miniExit,
+                   shiftDecay: drive.shiftDecay, exitThresh: drive.exitThresh },
+            crashes: race.crashN || 0 },
+    trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s, g: t.g,
+             cum, total: cum[cum.length - 1] } });
+  race.crashN = 0;
+  saveLaps();
+  refreshLapHud();
+}
+// 轨迹采样(0.1s): 位置/车头/速度 + 状态通道(漂移阶段首字母/喷气b/-) + 集气值
+function recordTraceSample(dt) {
+  if (!kartRoot || race.lapStartMs === null || !race.trace) return;
+  race.recAcc += dt;
+  if (race.recAcc < 0.1) return;
+  race.recAcc -= 0.1;
+  const t = race.trace, p = kartRoot.position, D = drive.drift;
+  t.x.push(+p.x.toFixed(2)); t.z.push(+p.z.toFixed(2));
+  t.h.push(+drive.heading.toFixed(3)); t.v.push(+drive.speed.toFixed(2));
+  t.s.push(D.phase !== 'none' ? D.phase[0] : (drive.boost ? 'b' : '-'));
+  t.g.push(Math.round(drive.gauge + D.pending));
+}
 
 // ---- 引擎/效果音(官方 $u 语义, REV_COMPARE §三) ----
 const SFX = { ctx: null, motor: null, motorGain: null, lastMotorUpd: 0,
@@ -1532,6 +1628,7 @@ renderer.setAnimationLoop(() => { try {
     drive.prevX = SPAWN.x; drive.prevZ = SPAWN.z;
     window.__balloonPos && window.__balloonPos.set(0, 1.15, 1.8);
     window.__balloonVel && window.__balloonVel.set(0, 0, 0);
+    resetLapProgress();   // 回出生点 = 圈进度清零(已存圈记录保留)
   };
     const steerTarget = left ? 1 : right ? -1 : 0;
   drive.steer += (steerTarget - drive.steer) * Math.min(1, 8 * dt);
@@ -1602,6 +1699,8 @@ renderer.setAnimationLoop(() => { try {
     // 围栏碰撞: 车到中心线折线的垂直距离(routeDist)跨越 路缘+0.4 即拦; 跳起可越
     const rd = routeDist(p.x, p.z, drive.routeHint, p.y);
     drive.routeHint = rd.i;
+    updateLapCross(rd.i, drive.speed);   // 过线检测/圈计时(正向冲线即开 lap1)
+    recordTraceSample(dt);               // 本圈轨迹采样(0.1s)
     let snapped = false;
     if (drive.airY < 0.9) {
       // 前后帧都对"当前最近路段"测量 —— 此前 dPrev 用旧参照, 弯道/近路段区域参照跳变
@@ -1611,6 +1710,7 @@ renderer.setAnimationLoop(() => { try {
         p.x = drive.prevX; p.z = drive.prevZ;
         bounceVel(-0.3);
         snapped = true;
+        race.crashN = (race.crashN || 0) + 1;   // 圈碰撞计数(录制)
         if (Math.abs(drive.speed) > 2 && performance.now() - SFX.lastCrash > 2000) {
           SFX.lastCrash = performance.now();
           sfxPlay('crash', { volume: Math.min(1, Math.max(0.1, Math.abs(drive.speed) * 0.1)) });
