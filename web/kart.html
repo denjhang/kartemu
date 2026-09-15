@@ -98,6 +98,17 @@
     <span id="kShift" style="display:inline-block; min-width:34px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">Shift</span>
     <span id="kCtrl"  style="display:inline-block; min-width:34px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">Ctrl</span>
   </div>
+  <!-- 圈记录历史弹窗(玩家 + AI 圈次排行) -->
+  <div id="lapHistPop" style="position:fixed; left:50%; top:50%; transform:translate(-50%,-50%);
+       min-width:320px; max-height:70vh; overflow-y:auto; padding:12px 16px; display:none;
+       background:rgba(8,12,20,.92); border:1px solid #4a5a7a; border-radius:10px;
+       color:#fff; font:13px/1.7 monospace; z-index:50;">
+    <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+      <b style="color:#ffd200">历史圈次排行</b>
+      <button id="lapHistClose" style="cursor:pointer; font:12px monospace;">关闭</button>
+    </div>
+    <div id="lapHistBody"></div>
+  </div>
   <!-- 圈数牌(官方 TimeAttack lapinfo: myLap/totalLap + timeinfo/bestinfo, deob vT L13177/dT L13085)
        顶部居中黑色半透明板 + 大号黄色当前圈数; 无圈数上限 -> 只显示当前圈 + 本圈用时 + 最快圈 -->
   <div id="lapinfo" style="position:fixed; left:50%; top:10px; transform:translateX(-50%);
@@ -178,6 +189,8 @@
   <div>
     <button id="lapClear" style="font:12px monospace; padding:2px 8px; cursor:pointer;"
             title="清空全部圈记录与最快圈">清空圈记录</button>
+    <button id="lapHist" style="font:12px monospace; padding:2px 8px; cursor:pointer;"
+            title="查看玩家与 AI 的历史圈次排行">圈记录</button>
     <button id="aiAdd" style="font:bold 12px monospace; padding:2px 8px; cursor:pointer;"
             title="AI 车手加入对战(需先跑完一圈, 学习你的圈记录, 之后自我优化)">+ AI车手</button>
     <button id="aiDel" style="font:bold 12px monospace; padding:2px 8px; cursor:pointer;">− AI车手</button>
@@ -817,6 +830,7 @@ const race = {
   trace: null, recAcc: 0, prevFr: -1, crashN: 0,
   cp: 0,                       // 下一个应通过的检查点序号(0..CP_FR.length)
   started: false,              // 公平开赛: 玩家前进才 true
+  aiLaps: [],                  // AI 完成圈历史(排行榜弹窗展示)
 };
 try {
   const s = JSON.parse(localStorage.getItem(LAPS_KEY));
@@ -839,6 +853,8 @@ try {
       t.g = t.g || [];
     }
   }
+  const al = JSON.parse(localStorage.getItem('kartemu_ailaps_v1'));
+  if (Array.isArray(al)) race.aiLaps = al.slice(0, 50);
 } catch (e) {}
 function saveLaps() {
   race.records.sort((a, b) => a.ms - b.ms);
@@ -883,9 +899,29 @@ function resetLapProgress() {
   updateLapUI();
 }
 document.getElementById('lapClear').onclick = () => {
-  race.records = []; race.bestMs = 0;
+  race.records = []; race.bestMs = 0; race.aiLaps = [];
   try { localStorage.removeItem(LAPS_KEY); } catch (e) {}
+  try { localStorage.removeItem('kartemu_ailaps_v1'); } catch (e) {}
   updateLapUI();
+};
+// 圈记录历史弹窗: 玩家记录 + AI 圈次合并排行(最快在前, 显示 30 条)
+function renderLapHist() {
+  const rows = [
+    ...race.records.map(r => ({ name: '你', col: '#ffd200', ms: r.ms })),
+    ...race.aiLaps.map(l => ({ name: l.name, col: l.col, ms: l.ms })),
+  ].sort((a, b) => a.ms - b.ms).slice(0, 30);
+  document.getElementById('lapHistBody').innerHTML = rows.length
+    ? rows.map((r, i) =>
+        `<div><span style="color:${r.col}">●</span> ${String(i + 1).padStart(2)}. ${r.name}
+         <span style="float:right; color:#9fd;">${fmtMs(r.ms)}</span></div>`).join('')
+    : '<div style="color:#9ab">暂无圈记录 —— 先跑完一圈</div>';
+}
+document.getElementById('lapHist').onclick = () => {
+  renderLapHist();
+  document.getElementById('lapHistPop').style.display = 'block';
+};
+document.getElementById('lapHistClose').onclick = () => {
+  document.getElementById('lapHistPop').style.display = 'none';
 };
 window.__race = race;   // 调试句柄
 window.__FR = FR;       // 调试句柄
@@ -1022,6 +1058,7 @@ const aiList = [];
 let aiAdding = false;
 let aiWanted = 0;         // 持久化: 期望的 AI 数量(刷新页面后自动补齐)
 let aiAvoidList = null;   // 懒构建: solidColliders + 障碍柱
+const aiBanned = new Set();   // 被淘汰的跑法(参考轨迹黑名单, 不再被任何 AI 学习)
 window.__aiList = aiList; // 调试句柄
 function updateAiHud() {
   document.getElementById('aiAdd').disabled = race.records.length === 0;
@@ -1095,7 +1132,7 @@ async function addAI() {
       lane: (idx % 2 === 0 ? 1 : -1) * (1.5 + Math.floor(idx / 2) * 1.2),
       x: 0, z: 0, y: 0, heading: SPAWN.heading, velDir: SPAWN.heading,
       speed: 0, steer: 0, hintFr: 0,
-      rec: race.records[0],          // 初始学习玩家最快圈
+      rec: race.records.find(r => !aiBanned.has(r)) || race.records[0],   // 学习玩家最快圈(黑名单跑法除外)
       bestMs: 0,                     // 自己的历史最快(0=无)
       hintTr: 0, lap: 0, prevTrIdx: 0,
       lapT0: null, recAcc: 0, buf: null,   // 自录制
@@ -1256,19 +1293,23 @@ function aiFinishLap(ai, lapMs) {
   const t = ai.buf;
   ai.buf = null;
   if (!t || t.x.length < 10 || lapMs < 5000) return;
-  const learnedFromPlayer = race.records.length && race.records[0].ms < (ai.bestMs || Infinity) ? race.records[0].ms : Infinity;
+  // 圈次入历史(排行榜弹窗展示用)
+  race.aiLaps.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
+                     ms: Math.round(lapMs), ts: Date.now() });
+  if (race.aiLaps.length > 50) race.aiLaps.shift();
+  try { localStorage.setItem('kartemu_ailaps_v1', JSON.stringify(race.aiLaps)); } catch (e) {}
   const improved = lapMs < (ai.bestMs || Infinity);
   if (improved) {
     const cum = [0];
     for (let i = 1; i < t.x.length; i++)
       cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
-    ai.rec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total: cum[cum.length - 1] } };
-    ai.bestMs = Math.round(lapMs);
+    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total: cum[cum.length - 1] } };
+    ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
     ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
   }
-  if (race.records.length && race.records[0].ms < ai.rec.ms)
-    { ai.rec = race.records[0]; ai.hintTr = 0; ai.prevTrIdx = 0; }
-  void learnedFromPlayer;
+  // 玩家跑出更快圈(非黑名单跑法) => 改学玩家
+  const learn = race.records.find(r => !aiBanned.has(r));
+  if (learn && learn.ms < ai.rec.ms) { ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; }
   updateAiHud();
 }
 function updateAIs(dt) {
@@ -1302,6 +1343,26 @@ function updateAIs(dt) {
       ai.lap++;
       if (ai.lapT0 !== null) aiFinishLap(ai, performance.now() - ai.lapT0);
       ai.lapT0 = performance.now();
+      // 末位淘汰(前三保留): 领头 AI 冲线时, 淘汰进度最慢者; 其跑法入黑名单(惩罚)
+      if (aiList.length > 3) {
+        const prog = a => a.lap + a.hintTr / Math.max(1, a.rec.trace.x.length);
+        let leader = aiList[0], slow = aiList[0];
+        for (const o of aiList) {
+          if (prog(o) > prog(leader)) leader = o;
+          if (prog(o) < prog(slow)) slow = o;
+        }
+        if (ai === leader && slow !== ai) {
+          aiBanned.add(slow.rec);                 // 惩罚该跑法: 不再被学习
+          if (spectate === slow) spectate = null;
+          if (slow.sndDrift) { try { slow.sndDrift.src.stop(); slow.sndDrift.g.disconnect(); } catch (e) {} }
+          scene.remove(slow.root);
+          scene.remove(slow.skid.mesh);
+          slow.skid.geo.dispose();
+          aiList.splice(aiList.indexOf(slow), 1);
+          aiWanted = aiList.length; saveAiCount(); updateAiHud();
+          break;                                  // 名单已变, 本帧停止遍历
+        }
+      }
     }
     ai.prevTrIdx = idx;
     // 前方巡航点(弧长 lookahead + 车道横移)
@@ -1344,11 +1405,28 @@ function updateAIs(dt) {
       if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
     }
     // 速度 = 记录曲线完整复刻(无任何削弱) + 起步小喷窗口加成
-    const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
+    let vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
     if (ai.boostT > 0) ai.boostT -= dt;
+    // 自助脱困: 顶住不动(0.7s 位移 <1.2m 且在给油) => 倒车 1.2s 自己退出
+    ai.stT = ai.stT || { t2: 0, x: ai.x, z: ai.z };
+    ai.rev = ai.rev || 0;
+    if (ai.rev <= 0) {
+      ai.stT.t2 += dt;
+      if (ai.stT.t2 >= 0.7) {
+        const moved = Math.hypot(ai.x - ai.stT.x, ai.z - ai.stT.z);
+        if (moved < 1.2 && ai.speed > 3) ai.rev = 1.2;
+        ai.stT.t2 = 0; ai.stT.x = ai.x; ai.stT.z = ai.z;
+      }
+    }
+    const rev = ai.rev > 0;
+    if (rev) {
+      vTgt = -6;                                   // 倒车脱困
+      ai.rev -= dt;
+      ai.steer += ((ai.steer >= 0 ? -1 : 1) - ai.steer) * Math.min(1, 4 * dt);   // 反向带方向
+    }
     let dv = vTgt - ai.speed;
-    dv = Math.max(-OFFICIAL.gripBrake / OFFICIAL.mass, Math.min(OFFICIAL.forwardAccel / OFFICIAL.mass, dv * 2));
-    ai.speed = Math.max(0, ai.speed + dv * dt);
+    dv = Math.max(rev ? -40 : -OFFICIAL.gripBrake / OFFICIAL.mass, Math.min(OFFICIAL.forwardAccel / OFFICIAL.mass, dv * 2));
+    ai.speed = Math.max(rev ? -8 : 0, ai.speed + dv * dt);
     // 漂移样本只用于轮胎印与录制(轨迹/漂移/配置全部如实学习, 不做任何削弱)
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
@@ -1447,29 +1525,40 @@ function updateAIs(dt) {
       const A = bodies[i], B = bodies[j];
       const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz);
       if (d >= AI_RADIUS * 2 || d < 1e-4) continue;
-      const nx = dx / d, nz = dz / d, push = AI_RADIUS * 2 - d;
-      const withPlayer = A.player || B.player;
-      const va = Math.hypot(A.vx, A.vz), vb = Math.hypot(B.vx, B.vz);
-      const wA = vb / (va + vb + 0.01), wB = 1 - wA;   // wA = A 承担比例(越慢越大)
-      A.x -= nx * push * wA; A.z -= nz * push * wA;
-      B.x += nx * push * wB; B.z += nz * push * wB;
+      const nx = dx / d, nz = dz / d, push = (AI_RADIUS * 2 - d) / 2;
+      // 位置分离(几何解算, 各退一半)
+      A.x -= nx * push; A.z -= nz * push;
+      B.x += nx * push; B.z += nz * push;
+      // ---- 碰撞 = 动量定理(等质量刚体, 恢复系数 e=0.35) ----
+      // 法向相对速度 rv<0 = 相互接近; 冲量 j = -(1+e)/2·rv, 动量守恒(+j/-j),
+      // e<1 的动能损失 = 形变/声。速度大者自然占优: 同样的 Δv 对高速体
+      // 只是速度分数变小, 对低速体可能是反转向后。
       const rv = (B.vx - A.vx) * nx + (B.vz - A.vz) * nz;
       if (rv < 0) {
-        const imp = -rv * 0.7;
-        A.vx -= nx * imp * wB; A.vz -= nz * imp * wB;   // 快的一方动量损失小
-        B.vx += nx * imp * wA; B.vz += nz * imp * wA;   // 慢的一方被撞得更狠
-        if (Math.abs(rv) > 3 && (A.player || B.player)) {
-          if (performance.now() - SFX.lastCrash > 400) {
-            SFX.lastCrash = performance.now();
-            sfxPlay('crash', { volume: Math.min(1, Math.abs(rv) * 0.12) });
-          }
-          drive.speed *= 0.55; drive.velDir = drive.heading; drive.yawRate = (drive.yawRate || 0) * 0.3;
+        const jImp = -(1 + 0.35) / 2 * rv;
+        A.vx -= nx * jImp; A.vz -= nz * jImp;
+        B.vx += nx * jImp; B.vz += nz * jImp;
+        if (Math.abs(rv) > 3 && (A.player || B.player) && performance.now() - SFX.lastCrash > 400) {
+          SFX.lastCrash = performance.now();
+          sfxPlay('crash', { volume: Math.min(1, Math.abs(rv) * 0.12) });
         }
       }
-      if (A.player) { kartRoot.position.x = A.x; kartRoot.position.z = A.z; }
-      else { A.ai.x = A.x; A.ai.z = A.z; A.ai.speed = Math.max(0, A.vx * Math.sin(A.ai.velDir) + A.vz * Math.cos(A.ai.velDir)); }
-      if (B.player) { kartRoot.position.x = B.x; kartRoot.position.z = B.z; }
-      else { B.ai.x = B.x; B.ai.z = B.z; B.ai.speed = Math.max(0, B.vx * Math.sin(B.ai.velDir) + B.vz * Math.cos(B.ai.velDir)); }
+      // 玩家标量速度 = 碰撞后速度矢量在行进方向的投影 —— 动量定理如实生效:
+      // 被后车追尾会获得前向动量(加速), 顶前车才损失动能
+      if (A.player) {
+        kartRoot.position.x = A.x; kartRoot.position.z = A.z;
+        drive.speed = A.vx * Math.sin(drive.velDir) + A.vz * Math.cos(drive.velDir);
+      } else {
+        A.ai.x = A.x; A.ai.z = A.z;
+        A.ai.speed = Math.max(0, A.vx * Math.sin(A.ai.velDir) + A.vz * Math.cos(A.ai.velDir));
+      }
+      if (B.player) {
+        kartRoot.position.x = B.x; kartRoot.position.z = B.z;
+        drive.speed = B.vx * Math.sin(drive.velDir) + B.vz * Math.cos(drive.velDir);
+      } else {
+        B.ai.x = B.x; B.ai.z = B.z;
+        B.ai.speed = Math.max(0, B.vx * Math.sin(B.ai.velDir) + B.vz * Math.cos(B.ai.velDir));
+      }
     }
 }
 
