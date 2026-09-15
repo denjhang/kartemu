@@ -161,6 +161,11 @@
   <div>
     <button id="lapClear" style="font:12px monospace; padding:2px 8px; cursor:pointer;"
             title="清空全部圈记录与最快圈">清空圈记录</button>
+    <button id="aiAdd" style="font:bold 12px monospace; padding:2px 8px; cursor:pointer;"
+            title="AI 车手加入对战(需先跑完一圈, 学习你的圈记录, 之后自我优化)">+ AI车手</button>
+    <button id="aiDel" style="font:bold 12px monospace; padding:2px 8px; cursor:pointer;">− AI车手</button>
+    <span id="aiCount" style="color:#ffd200">AI: 0</span>
+    <span id="aiRec" style="color:#9ab"></span>
   </div>
   <div style="color:#9ab">↑↓ 油门/倒车 · ←→ 转向 · Ctrl 喷火(N2O) · R 回出生点</div>
   </div>
@@ -389,6 +394,19 @@ function drawMinimap() {
   mmCtx.closePath(); mmCtx.fill();
   mmCtx.strokeStyle = '#20242c'; mmCtx.lineWidth = 1; mmCtx.stroke();
   mmCtx.restore();
+  // AI 车手: dye 颜色小三角(与车身/人物染色绑定一致)
+  for (const ai of aiList) {
+    const dye = DYE[ai.dyeId];
+    mmCtx.save();
+    mmCtx.translate(ai.x * mmScale + mmOX, ai.z * mmScale + mmOZ);
+    mmCtx.rotate(Math.PI - ai.heading);
+    mmCtx.fillStyle = `rgb(${dye.base[0]},${dye.base[1]},${dye.base[2]})`;
+    mmCtx.beginPath();
+    mmCtx.moveTo(0, -5); mmCtx.lineTo(3.8, 4.2); mmCtx.lineTo(-3.8, 4.2);
+    mmCtx.closePath(); mmCtx.fill();
+    mmCtx.strokeStyle = '#20242c'; mmCtx.lineWidth = 1; mmCtx.stroke();
+    mmCtx.restore();
+  }
   mmCoord.textContent = `X: ${kartRoot.position.x.toFixed(0)}  Z: ${kartRoot.position.z.toFixed(0)}  Y: ${kartRoot.position.y.toFixed(1)}`;
 }
 const ROAD_HALF = 20;                 // 路宽 40(用户要求加宽一倍), 半宽 20
@@ -780,6 +798,7 @@ const race = {
   lap: 0, lapStartMs: null, bestMs: 0, records: [],
   trace: null, recAcc: 0, prevFr: -1, crashN: 0,
   cp: 0,                       // 下一个应通过的检查点序号(0..CP_FR.length)
+  started: false,              // 公平开赛: 玩家前进才 true
 };
 try {
   const s = JSON.parse(localStorage.getItem(LAPS_KEY));
@@ -896,6 +915,405 @@ function recordTraceSample(dt) {
   t.h.push(+drive.heading.toFixed(3)); t.v.push(+drive.speed.toFixed(2));
   t.s.push(D.phase !== 'none' ? D.phase[0] : (drive.boost ? 'b' : '-'));
   t.g.push(Math.round(drive.gauge + D.pending));
+}
+
+// =====================================================================
+// AI 车手(影子式自学习)
+// - 染色 = 官方 itemTable dye/color 的运行时等价: body 贴图 dye6 蓝双键
+//   (base 19,121,219 / high 0,252,255) 替换为本 AI dye; 板车绿漆键
+//   (58,174,25, itemTable color4) 替换为 dye base —— 材质 color 归白,
+//   color 乘法对彩底贴图只会混色(此前"绿皮蛋"根因)。
+// - 初始学习玩家最快圈记录; 之后自己无限跑圈并录制自己的圈, 只保留更快
+//   的轨迹(淘汰慢路径); 玩家跑出更快的圈, AI 下一圈自动改学玩家记录。
+// - 碰撞约束: 碰碰车(玩家/AI 圆刚体) + 围栏夹回 + 避障绕行; 公平开赛:
+//   加 AI 后全员回 R 点, 玩家前进 AI 同步出发。
+// =====================================================================
+const DYE = {
+  1: { name: '红', base: [232, 39, 6], high: [255, 186, 0] },
+  2: { name: '黄', base: [255, 186, 0], high: [255, 255, 0] },
+  3: { name: '橙', base: [255, 130, 0], high: [255, 186, 82] },
+  4: { name: '绿', base: [58, 174, 25], high: [210, 255, 0] },
+  5: { name: '青', base: [0, 199, 206], high: [255, 255, 255] },
+  7: { name: '紫', base: [140, 56, 239], high: [255, 255, 255] },
+  9: { name: '粉', base: [248, 1, 122], high: [255, 190, 190] },
+  10: { name: '白', base: [243, 243, 243], high: [255, 255, 255] },
+};
+const DYE_SEQ = [1, 2, 3, 4, 5, 7, 9, 10];
+const DYE_KEY_BASE = [19, 121, 219], DYE_KEY_HIGH = [0, 252, 255], DYE_KEY_TOL2 = 12100;  // 110²
+const KART_KEY = [58, 174, 25], KART_KEY_TOL2 = 9000;                                     // 95²
+function remapTexture(tex, keys) {
+  const img = tex.image;
+  if (!img || !img.width) return tex;
+  const c = document.createElement('canvas');
+  c.width = img.width; c.height = img.height;
+  const g = c.getContext('2d');
+  g.drawImage(img, 0, 0);
+  const d = g.getImageData(0, 0, c.width, c.height), px = d.data;
+  for (let i = 0; i < px.length; i += 4) {
+    for (const k of keys) {
+      if ((px[i] - k.f[0]) ** 2 + (px[i + 1] - k.f[1]) ** 2 + (px[i + 2] - k.f[2]) ** 2 < k.t2) {
+        px[i] = k.to[0]; px[i + 1] = k.to[1]; px[i + 2] = k.to[2];
+        break;
+      }
+    }
+  }
+  g.putImageData(d, 0, 0);
+  const nt = new THREE.CanvasTexture(c);
+  nt.colorSpace = THREE.SRGBColorSpace;
+  nt.flipY = tex.flipY; nt.wrapS = tex.wrapS; nt.wrapT = tex.wrapT;
+  return nt;
+}
+const AI_KEY = 'kartemu_ai_v1';
+const AI_RADIUS = 0.95;
+const aiList = [];
+let aiAdding = false;
+let aiAvoidList = null;   // 懒构建: solidColliders + 障碍柱
+window.__aiList = aiList; // 调试句柄
+function updateAiHud() {
+  document.getElementById('aiAdd').disabled = race.records.length === 0;
+  document.getElementById('aiCount').textContent = 'AI: ' + aiList.length;
+  const aiBest = aiList.reduce((m, a) => a.bestMs ? Math.min(m, a.bestMs) : m, Infinity);
+  document.getElementById('aiRec').textContent =
+    aiList.length && isFinite(aiBest) ? `AI最快 ${fmtMs(aiBest)}` : '';
+}
+async function addAI() {
+  if (aiAdding || race.records.length === 0 || aiList.length >= 8) return;
+  aiAdding = true;
+  try {
+    const [kart, dao] = await Promise.all([
+      new GLTFLoader().loadAsync('kart/kart.gltf'),
+      new GLTFLoader().loadAsync('character/dao.gltf'),
+    ]);
+    [kart, dao].forEach(g => g.scene.traverse(o => { if (o.isMesh) o.frustumCulled = false; }));
+    const idx = aiList.length;
+    const dyeId = DYE_SEQ[idx % DYE_SEQ.length];
+    const dye = DYE[dyeId];
+    // 人物 body: dye6 蓝双键 -> 本 AI dye(官方 Fw/Dw 贴图合成的运行时等价)
+    dao.scene.traverse(o => {
+      if (o.isMesh && o.material && /body/i.test(o.material.name || '')) {
+        o.material = o.material.clone();
+        if (o.material.map) {
+          o.material.map = remapTexture(o.material.map, [
+            { f: DYE_KEY_BASE, t2: DYE_KEY_TOL2, to: dye.base },
+            { f: DYE_KEY_HIGH, t2: DYE_KEY_TOL2, to: dye.high },
+          ]);
+          o.material.color.set(0xffffff);
+        } else {
+          o.material.color.setRGB(dye.base[0] / 255, dye.base[1] / 255, dye.base[2] / 255);
+        }
+      }
+    });
+    // 板车: 绿漆键(color4) -> dye base
+    kart.scene.traverse(o => {
+      if (o.isMesh && o.material && /^kart$/i.test(o.material.name || '')) {
+        o.material = o.material.clone();
+        if (o.material.map) {
+          o.material.map = remapTexture(o.material.map, [{ f: KART_KEY, t2: KART_KEY_TOL2, to: dye.base }]);
+          o.material.color.set(0xffffff);
+        } else {
+          o.material.color.setRGB(dye.base[0] / 255, dye.base[1] / 255, dye.base[2] / 255);
+        }
+      }
+    });
+    scene.add(kart.scene);
+    const root = kart.scene;
+    const charRoot = dao.scene.getObjectByName('char_root');
+    root.getObjectByName('ReKart').children[6].add(charRoot);
+    const mixer = new THREE.AnimationMixer(charRoot);
+    let curAction = null, curName = '';
+    const setAnim = (name, soft) => {
+      if (soft && name === curName) return;
+      const clip = dao.animations.find(a => a.name === name);
+      if (!clip) return;
+      const act = mixer.clipAction(clip);
+      act.setLoop(THREE.LoopRepeat);
+      act.reset().play();
+      if (curAction && curAction !== act) curAction.stop();
+      curAction = act; curName = name;
+    };
+    setAnim('f40');
+    // 出生位: 起点线后横向排开; lane = 巡线横向车道(防收拢到玩家线上)
+    const r0 = latRight(FR[0].f);
+    const side = (idx % 2 === 0 ? 1 : -1) * (Math.floor(idx / 2) + 1) * 2.2;
+    const ai = {
+      root, mixer, setAnim, dyeId,
+      homeX: SPAWN.x + r0[0] * side, homeZ: SPAWN.z + r0[1] * side,
+      lane: (idx % 2 === 0 ? 1 : -1) * (1.5 + Math.floor(idx / 2) * 1.2),
+      x: 0, z: 0, y: 0, heading: SPAWN.heading, velDir: SPAWN.heading,
+      speed: 0, steer: 0, hintFr: 0,
+      rec: race.records[0],          // 初始学习玩家最快圈
+      bestMs: 0,                     // 自己的历史最快(0=无)
+      hintTr: 0, lap: 0, prevTrIdx: 0,
+      lapT0: null, recAcc: 0, buf: null,   // 自录制
+    };
+    // 喷火: port0 三层锥(与玩家同构)
+    {
+      const rk = root.getObjectByName('ReKart');
+      ai.flames = [[0.10, 1.15, 0xff6618, 0.55], [0.068, 0.85, 0xffaa33, 0.75], [0.04, 0.55, 0xfff2b0, 0.95]]
+        .map(([r, len, color, op]) => {
+          const f = new THREE.Mesh(
+            new THREE.ConeGeometry(r, len, 8, 1, true),
+            new THREE.MeshBasicMaterial({ color, transparent: true, opacity: op,
+              blending: THREE.AdditiveBlending, depthWrite: false, side: THREE.DoubleSide }));
+          f.visible = false;
+          f.position.set(0.198, 0.822 + len / 2, 0.231);
+          f.userData.baseLen = len;
+          rk.add(f);
+          return f;
+        });
+    }
+    // 轮胎印: 单条带(漂移样本落印)
+    {
+      const g = new THREE.BufferGeometry();
+      const pos = new Float32Array(400 * 6 * 3);
+      g.setAttribute('position', new THREE.BufferAttribute(pos, 3).setUsage(THREE.DynamicDrawUsage));
+      g.setDrawRange(0, 0);
+      const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({
+        color: 0x181818, transparent: true, opacity: 0.4, depthWrite: false,
+        side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 }));
+      m.frustumCulled = false;
+      scene.add(m);
+      ai.skid = { pos, geo: g, mesh: m, head: 0, last: null };
+    }
+    aiList.push(ai);
+    resetAllToGrid();
+    updateAiHud();
+  } catch (e) { console.error('addAI failed', e); }
+  aiAdding = false;
+}
+function removeAI() {
+  const ai = aiList.pop();
+  if (!ai) return;
+  scene.remove(ai.root);
+  scene.remove(ai.skid.mesh);
+  ai.skid.geo.dispose();
+  ai.root.traverse(o => { if (o.isMesh && o.geometry) o.geometry.dispose(); });
+  updateAiHud();
+}
+// 公平开赛: 全员回 R 点, 玩家前进 AI 才出发
+function resetAllToGrid() {
+  resetLapProgress();
+  race.started = false;
+  for (const ai of aiList) {
+    ai.speed = 0; ai.steer = 0;
+    ai.heading = ai.velDir = SPAWN.heading;
+    ai.x = ai.homeX; ai.z = ai.homeZ;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.hintFr = 0; ai.lap = 0;
+    ai.lapT0 = null; ai.recAcc = 0; ai.buf = null;
+  }
+  window.respawnToSpawn && window.respawnToSpawn();
+  race.started = false;
+}
+document.getElementById('aiAdd').onclick = addAI;
+document.getElementById('aiDel').onclick = removeAI;
+
+// AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
+function aiNearestTrace(ai) {
+  const t = ai.rec.trace, n = t.x.length;
+  let best = ai.hintTr, bd = Infinity;
+  for (let o = -40; o <= 40; o++) {
+    const i = (ai.hintTr + o + n) % n;
+    const dd = (t.x[i] - ai.x) * (t.x[i] - ai.x) + (t.z[i] - ai.z) * (t.z[i] - ai.z);
+    if (dd < bd) { bd = dd; best = i; }
+  }
+  if (bd > 900) {
+    for (let i = 0; i < n; i++) {
+      const dd = (t.x[i] - ai.x) * (t.x[i] - ai.x) + (t.z[i] - ai.z) * (t.z[i] - ai.z);
+      if (dd < bd) { bd = dd; best = i; }
+    }
+  }
+  return best;
+}
+// AI 轮胎印落印(单条带, 后轮中心连线)
+function dropAiSkid(ai) {
+  const s = ai.skid;
+  if (Math.abs(ai.speed) < 2) { s.last = null; return; }
+  const fx = Math.sin(ai.heading), fz = Math.cos(ai.heading);
+  const wx = ai.x - fx * 0.5, wz = ai.z - fz * 0.5;
+  const y = ai.y + 0.02;
+  if (s.last) {
+    const dx = wx - s.last.x, dz = wz - s.last.z;
+    const len = Math.hypot(dx, dz);
+    if (len > 0.05 && len < 2) {
+      const nx = -dz / len * 0.2, nz = dx / len * 0.2;
+      const p = s.pos, i = (s.head % 400) * 18;
+      p[i]   = s.last.x - nx; p[i+1]  = s.last.y; p[i+2]  = s.last.z - nz;
+      p[i+3] = s.last.x + nx; p[i+4]  = s.last.y; p[i+5]  = s.last.z + nz;
+      p[i+6] = wx - nx;       p[i+7]  = y;        p[i+8]  = wz - nz;
+      p[i+9] = s.last.x + nx; p[i+10] = s.last.y; p[i+11] = s.last.z + nz;
+      p[i+12]= wx - nx;       p[i+13] = y;        p[i+14] = wz - nz;
+      p[i+15]= wx + nx;       p[i+16] = y;        p[i+17] = wz + nz;
+      s.head++;
+      s.geo.setDrawRange(0, Math.min(s.head, 400) * 6);
+      s.geo.attributes.position.needsUpdate = true;
+    } else if (len >= 2) s.last = null;
+  }
+  s.last = { x: wx, z: wz, y };
+}
+// AI 完成一圈: 录制轨迹 vs 现有参考 —— 更快则替换(淘汰慢路径);
+// 玩家最快圈比自己参考快 => 改学玩家(结合玩家最佳水平)
+function aiFinishLap(ai, lapMs) {
+  const t = ai.buf;
+  ai.buf = null;
+  if (!t || t.x.length < 10 || lapMs < 5000) return;
+  const learnedFromPlayer = race.records.length && race.records[0].ms < (ai.bestMs || Infinity) ? race.records[0].ms : Infinity;
+  const improved = lapMs < (ai.bestMs || Infinity);
+  if (improved) {
+    const cum = [0];
+    for (let i = 1; i < t.x.length; i++)
+      cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
+    ai.rec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, cum, total: cum[cum.length - 1] } };
+    ai.bestMs = Math.round(lapMs);
+    ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
+  }
+  if (race.records.length && race.records[0].ms < ai.rec.ms)
+    { ai.rec = race.records[0]; ai.hintTr = 0; ai.prevTrIdx = 0; }
+  void learnedFromPlayer;
+  updateAiHud();
+}
+function updateAIs(dt) {
+  if (!aiList.length) return;
+  if (!aiAvoidList)
+    aiAvoidList = solidColliders.concat(obstacles.map(o => ({ x: o.position.x, z: o.position.z, r: 1.2 })));
+  const aiTraffic = [];
+  if (kartRoot) aiTraffic.push({ x: kartRoot.position.x, z: kartRoot.position.z, v: Math.abs(drive.speed) });
+  for (const o of aiList) aiTraffic.push({ x: o.x, z: o.z, v: o.speed });
+  for (let k = 0; k < aiList.length; k++) {
+    const ai = aiList[k];
+    if (!race.started) {                     // 网格待命
+      ai.root.position.set(ai.x, ai.y, ai.z);
+      ai.root.rotation.y = ai.heading;
+      ai.setAnim('f40', true);
+      ai.mixer.update(dt);
+      ai.flames.forEach(f => f.visible = false);
+      continue;
+    }
+    const t = ai.rec.trace, n = t.x.length;
+    const idx = aiNearestTrace(ai);
+    ai.hintTr = idx;
+    // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
+    if (ai.prevTrIdx > n * 0.75 && idx < n * 0.25) {
+      ai.lap++;
+      if (ai.lapT0 !== null) aiFinishLap(ai, performance.now() - ai.lapT0);
+      ai.lapT0 = performance.now();
+    }
+    ai.prevTrIdx = idx;
+    // 前方巡航点(弧长 lookahead + 车道横移)
+    const look = 7 + Math.abs(ai.speed) * 0.25;
+    const sHere = t.cum[idx];
+    let li = idx;
+    while (li < n - 1 && t.cum[li] - sHere < look) li++;
+    if (li >= n - 1) li = 0;
+    const th = t.h[li] || 0;
+    const trx = -Math.cos(th), trz = Math.sin(th);
+    const dx = t.x[li] + trx * ai.lane - ai.x, dz = t.z[li] + trz * ai.lane - ai.z;
+    const desired = Math.atan2(dx, dz);
+    let diff = (desired - ai.heading) % (Math.PI * 2);
+    if (diff > Math.PI) diff -= Math.PI * 2;
+    if (diff < -Math.PI) diff += Math.PI * 2;
+    // 避障: 前方探测点撞实体则侧向绕行
+    let avoid = 0;
+    {
+      const fx = Math.sin(ai.heading), fz = Math.cos(ai.heading);
+      const la = 4 + Math.abs(ai.speed) * 0.4;
+      const ax = ai.x + fx * la, az = ai.z + fz * la;
+      for (const c of aiAvoidList) {
+        const ox = ax - c.x, oz = az - c.z, rr = c.r + 1.4;
+        if (ox * ox + oz * oz < rr * rr) { avoid = (dx * fz - dz * fx) > 0 ? -0.9 : 0.9; break; }
+      }
+    }
+    const steerTgt = Math.max(-1, Math.min(1, diff * 2.0 + avoid));
+    ai.steer += (steerTgt - ai.steer) * Math.min(1, 8 * dt);
+    const spd = Math.abs(ai.speed);
+    ai.heading += ai.steer * OFFICIAL.maxSteerDeg * Math.PI / 180 * 3.5
+                * Math.min(1, spd / 10) * dt;
+    // 跟车刹车(前车锥内保车距, 防持续追尾抖动)
+    let vCap = Infinity;
+    for (const b of aiTraffic) {
+      if (b.self === ai) continue;
+      const bx = b.x - ai.x, bz = b.z - ai.z;
+      const bd = Math.hypot(bx, bz);
+      if (bd < 0.1 || bd > 9) continue;
+      const fwd = (bx * Math.sin(ai.heading) + bz * Math.cos(ai.heading)) / bd;
+      if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
+    }
+    const vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]), vCap));
+    let dv = vTgt - ai.speed;
+    dv = Math.max(-OFFICIAL.gripBrake / OFFICIAL.mass, Math.min(OFFICIAL.forwardAccel / OFFICIAL.mass, dv * 2));
+    ai.speed = Math.max(0, ai.speed + dv * dt);
+    // 漂移样本低抓地(侧滑姿态可见) + 轮胎印
+    const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
+    const grip = driftSamp ? 2.2 : (Math.abs(diff) > 0.35 ? 4 : 9);
+    ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
+    ai.x += Math.sin(ai.velDir) * ai.speed * dt;
+    ai.z += Math.cos(ai.velDir) * ai.speed * dt;
+    if (driftSamp) dropAiSkid(ai);
+    else ai.skid.last = null;
+    // 围栏夹回(不许穿墙)
+    {
+      const rd = routeDist(ai.x, ai.z, ai.hintFr, ai.y);
+      ai.hintFr = rd.i;
+      if (rd.dist > ROAD_HALF + 0.4) {
+        const fr = FR[rd.i];
+        const kk = (ROAD_HALF + 0.35) / (rd.dist || 1);
+        ai.x = fr.p[0] + (ai.x - fr.p[0]) * kk;
+        ai.z = fr.p[2] + (ai.z - fr.p[2]) * kk;
+        ai.speed *= 0.5;
+      }
+    }
+    ai.hintFr = routeNearest(ai.x, ai.z, ai.hintFr, ai.y);
+    ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);
+    ai.root.position.set(ai.x, ai.y, ai.z);
+    ai.root.rotation.y = ai.heading;
+    ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
+    ai.mixer.update(dt);
+    // 喷火: 提速段可见
+    const firing = (t.v[idx] - ai.speed > 6 && ai.speed > 5);
+    ai.flames.forEach((f, i) => {
+      f.visible = firing;
+      if (firing) {
+        const len = f.userData.baseLen * (0.82 + 0.3 * Math.abs(Math.sin(drive.time * 23 + i * 1.7)));
+        f.scale.set(1, len / f.userData.baseLen, 1);
+      }
+    });
+    // 自录制(0.1s, 与玩家采样同构)
+    ai.recAcc += dt;
+    if (ai.recAcc >= 0.1) {
+      ai.recAcc -= 0.1;
+      if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [] };
+      ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
+      ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
+    }
+  }
+  // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4)
+  const bodies = [];
+  if (kartRoot) bodies.push({ x: kartRoot.position.x, z: kartRoot.position.z, vx: Math.sin(drive.velDir) * drive.speed, vz: Math.cos(drive.velDir) * drive.speed, player: true });
+  for (const ai of aiList) bodies.push({ x: ai.x, z: ai.z, vx: Math.sin(ai.velDir) * ai.speed, vz: Math.cos(ai.velDir) * ai.speed, ai, self: ai });
+  for (let i = 0; i < bodies.length; i++)
+    for (let j = i + 1; j < bodies.length; j++) {
+      const A = bodies[i], B = bodies[j];
+      const dx = B.x - A.x, dz = B.z - A.z, d = Math.hypot(dx, dz);
+      if (d >= AI_RADIUS * 2 || d < 1e-4) continue;
+      const nx = dx / d, nz = dz / d, push = (AI_RADIUS * 2 - d) / 2;
+      A.x -= nx * push; A.z -= nz * push; B.x += nx * push; B.z += nz * push;
+      const rv = (B.vx - A.vx) * nx + (B.vz - A.vz) * nz;
+      if (rv < 0) {
+        const imp = -rv * 0.7;
+        A.vx -= nx * imp; A.vz -= nz * imp;
+        B.vx += nx * imp; B.vz += nz * imp;
+        if (Math.abs(rv) > 3 && (A.player || B.player)) {
+          if (performance.now() - SFX.lastCrash > 400) {
+            SFX.lastCrash = performance.now();
+            sfxPlay('crash', { volume: Math.min(1, Math.abs(rv) * 0.12) });
+          }
+          drive.speed *= 0.55; drive.velDir = drive.heading; drive.yawRate = (drive.yawRate || 0) * 0.3;
+        }
+      }
+      if (A.player) { kartRoot.position.x = A.x; kartRoot.position.z = A.z; }
+      else { A.ai.x = A.x; A.ai.z = A.z; A.ai.speed = Math.max(0, A.vx * Math.sin(A.ai.velDir) + A.vz * Math.cos(A.ai.velDir)); }
+      if (B.player) { kartRoot.position.x = B.x; kartRoot.position.z = B.z; }
+      else { B.ai.x = B.x; B.ai.z = B.z; B.ai.speed = Math.max(0, B.vx * Math.sin(B.ai.velDir) + B.vz * Math.cos(B.ai.velDir)); }
+    }
 }
 
 // ---- 引擎/效果音(官方 $u 语义, REV_COMPARE §三) ----
@@ -1776,6 +2194,9 @@ renderer.setAnimationLoop(() => { try {
     updateLapCross(rd.i, drive.speed);   // 过线检测/圈计时(正向冲线即开 lap1)
     recordTraceSample(dt);               // 本圈轨迹采样(0.1s)
     updateLapUI();                       // 圈数牌(官方 lapinfo 样式)
+    // AI 车手: 玩家起步瞬间同步出发
+    if (!race.started && drive.speed > 1) race.started = true;
+    updateAIs(dt);
     let snapped = false;
     if (drive.airY < 0.9) {
       // 前后帧都对"当前最近路段"测量 —— 此前 dPrev 用旧参照, 弯道/近路段区域参照跳变
