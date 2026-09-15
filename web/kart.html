@@ -760,7 +760,11 @@ const race = {
 };
 try {
   const s = JSON.parse(localStorage.getItem(LAPS_KEY));
-  if (s && Array.isArray(s.records)) { race.records = s.records; race.bestMs = s.bestMs || 0; }
+  if (s && Array.isArray(s.records)) {
+    // 过滤历史毛刺记录(<10s 的"圈时"在本赛道不可能是真实圈)
+    race.records = s.records.filter(r => r.ms >= 10000);
+    race.bestMs = race.records.length ? Math.min(...race.records.map(r => r.ms)) : 0;
+  }
 } catch (e) {}
 function saveLaps() {
   race.records.sort((a, b) => a.ms - b.ms);
@@ -791,14 +795,23 @@ function resetLapProgress() {
 window.__race = race;   // 调试句柄
 window.__FR = FR;       // 调试句柄
 // 过线检测: 路线帧号 75%->25% 正穿(速度>0) = 冲线; 反穿撤一圈
+// 防毛刺: routeNearest 丢失后全局重找时 rd.i 可能跳到环回另一侧(赛道折叠段
+// 物理相邻), 会被误判成过线 => 记录出 2 秒"圈时"。两道闸:
+//  1) 单帧帧号跳变超过 60(合法移动 ≤ 搜索窗口 31) = 检测跳变, 忽略本次;
+//  2) 距上次冲线不足 10s 的"完成圈" = 毛刺, 不落记录不重置计时。
 function updateLapCross(frIdx, speed) {
   const N = FR.length;
-  if (race.prevFr >= 0 && speed > 0.5) {
-    const p = race.prevFr / N, c = frIdx / N;
-    if (p > 0.75 && c < 0.25) onLapCross();
-    else if (p < 0.25 && c > 0.75 && race.lap > 0) {
-      race.lap--; race.lapStartMs = null; race.trace = null;
-      updateLapUI();
+  if (race.prevFr >= 0) {
+    const fwd = (frIdx - race.prevFr + N) % N;
+    const back = (race.prevFr - frIdx + N) % N;
+    if (fwd > 60 && back > 60) { race.prevFr = frIdx; return; }   // 检测跳变
+    if (speed > 0.5) {
+      const p = race.prevFr / N, c = frIdx / N;
+      if (p > 0.75 && c < 0.25) onLapCross();
+      else if (p < 0.25 && c > 0.75 && race.lap > 0) {
+        race.lap--; race.lapStartMs = null; race.trace = null;
+        updateLapUI();
+      }
     }
   }
   race.prevFr = frIdx;
@@ -807,6 +820,7 @@ function onLapCross() {
   const now = performance.now();
   if (race.lapStartMs !== null) {          // lap1 之后的每次冲线 = 完成一圈
     const lapMs = now - race.lapStartMs;
+    if (lapMs < 10000) return;             // 毛刺冲线: 不落记录, 计时器不动
     if (race.trace && race.trace.x.length > 10) commitLap(lapMs);
     if (race.bestMs === 0 || lapMs < race.bestMs) race.bestMs = lapMs;
   }
