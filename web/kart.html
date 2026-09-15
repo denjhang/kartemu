@@ -1046,6 +1046,8 @@ async function addAI() {
       bestMs: 0,                     // 自己的历史最快(0=无)
       hintTr: 0, lap: 0, prevTrIdx: 0,
       lapT0: null, recAcc: 0, buf: null,   // 自录制
+      // 资源状态与玩家同规则: 集气条 + 双 N2O 槽 + 喷气状态 + 道具数
+      gauge: 0, slots: [-1, -1], state: 0, stateMs: 0, item: 0,
     };
     // 喷火: port0 三层锥(与玩家同构)
     {
@@ -1251,6 +1253,25 @@ function updateAIs(dt) {
     // 漂移样本只用于轮胎印与录制(轨迹/漂移/配置全部如实学习, 不做任何削弱)
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
+    // ---- 资源规则与玩家完全相同 ----
+    // 集气: 漂移中按漂移时长积累(玩家 5-8 次最佳化漂移集满 4300 的同标度)
+    if (driftSamp && ai.speed > 0) {
+      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + 700 * dt);
+      if (ai.gauge >= OFFICIAL.driftMaxGauge) {
+        ai.gauge = 0;
+        const slot = ai.slots.indexOf(-1);
+        if (slot >= 0) ai.slots[slot] = 6;      // 满槽 -> 获得 N2O
+      }
+    }
+    // 喷气: 仅当记录样本为喷气(b)且槽里有 N2O 才消耗一个大喷(无槽不喷)
+    if (ai.stateMs > 0) {
+      ai.stateMs -= dt * 1000;
+      if (ai.stateMs <= 0) ai.state = 0;
+    }
+    if (t.s && t.s[idx] === 'b' && ai.state === 0 && ai.slots[0] === 6) {
+      ai.slots.shift(); ai.slots.push(-1);
+      ai.state = 3; ai.stateMs = 3000;
+    }
     ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
     ai.x += Math.sin(ai.velDir) * ai.speed * dt;
     ai.z += Math.cos(ai.velDir) * ai.speed * dt;
@@ -1274,8 +1295,8 @@ function updateAIs(dt) {
     ai.root.rotation.y = ai.heading;
     ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
     ai.mixer.update(dt);
-    // 喷火: 提速段可见
-    const firing = (t.v[idx] - ai.speed > 6 && ai.speed > 5);
+    // 喷火: 仅在有 N2O 状态(消耗槽位换来的大喷)时可见 —— 与玩家同规则
+    const firing = ai.state !== 0;
     ai.flames.forEach((f, i) => {
       f.visible = firing;
       if (firing) {
