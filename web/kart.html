@@ -566,7 +566,9 @@ const skids = [0, 1].map(() => {
   return { pos, mesh: m, head: 0, last: null };
 });
 function dropSkid() {
-  if (!kartRoot || Math.abs(drive.speed) < 2 || kartRoot.position.y > 0.9) {
+  // 离地判断必须用 airY(跳跃高度) —— position.y 含路面高程, 这条赛道大部分路段
+  // 高程 >0.9, 旧判断把高海拔路面全判成"空中", 轮胎印几乎不可见(老bug根因)
+  if (!kartRoot || Math.abs(drive.speed) < 2 || drive.airY > 0.05) {
     for (const s of skids) s.last = null;                // 条带中断
     return;
   }
@@ -602,17 +604,17 @@ function dropSkid() {
 // —— 出生在线上时路线帧号 0->1 无环回跨越, 过线检测永远不触发(按R后冲线无lap的根因)
 const SPAWN_FR = FR.length - 3;
 const SPAWN = { x: FR[SPAWN_FR].p[0], z: FR[SPAWN_FR].p[2], heading: Math.atan2(FR[SPAWN_FR].f[0], FR[SPAWN_FR].f[2]) };
-// 起点门架(视觉地标)
+// 起点门架(视觉地标) = 计时线 FR[0], 宽度与路面一致(ROAD_HALF*2)
 {
-  const f = FR[4], r = latRight(f.f);
+  const f = FR[0], r = latRight(f.f);
   const postGeo = new THREE.CylinderGeometry(0.15, 0.15, 7, 8);
   const postMat = lambert(0xd8dde2);
   for (const side of [1, -1]) {
     const post = new THREE.Mesh(postGeo, postMat);
-    post.position.set(f.p[0] + r[0] * 9.5 * side, f.p[1] + 3.5, f.p[2] + r[1] * 9.5 * side);
+    post.position.set(f.p[0] + r[0] * (ROAD_HALF + 0.5) * side, f.p[1] + 3.5, f.p[2] + r[1] * (ROAD_HALF + 0.5) * side);
     scenery.add(post);
   }
-  const bar = new THREE.Mesh(new THREE.BoxGeometry(19.6, 0.5, 0.5), lambert(0xcc4433));
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(ROAD_HALF * 2 + 1, 0.5, 0.5), lambert(0xcc4433));
   bar.position.set(f.p[0], f.p[1] + 7, f.p[2]);
   bar.rotation.y = Math.atan2(r[0], r[1]) + Math.PI / 2;
   scenery.add(bar);
