@@ -1364,12 +1364,15 @@ function updateAIs(dt) {
     const idx = aiNearestTrace(ai);
     ai.hintTr = idx;
     // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
+    // 注意: 发车位在轨迹起点线后方, 起步瞬间的第一次环回只是"开始计时",
+    // 不是完成圈 —— 淘汰/学习只在真实完成圈(lapT0 已有计时)时触发
+    const finished = ai.lapT0 !== null;
     if (ai.prevTrIdx > n * 0.75 && idx < n * 0.25) {
       ai.lap++;
-      if (ai.lapT0 !== null) aiFinishLap(ai, performance.now() - ai.lapT0);
+      if (finished) aiFinishLap(ai, performance.now() - ai.lapT0);
       ai.lapT0 = performance.now();
-      // 末位淘汰(前三保留): 领头 AI 冲线时, 淘汰进度最慢者; 其跑法入黑名单(惩罚)
-      if (aiList.length > 3) {
+      // 末位淘汰(前三保留): 领头 AI 完成真实圈时, 淘汰进度最慢者; 其跑法入黑名单(惩罚)
+      if (finished && aiList.length > 3) {
         const prog = a => a.lap + a.hintTr / Math.max(1, a.rec.trace.x.length);
         let leader = aiList[0], slow = aiList[0];
         for (const o of aiList) {
