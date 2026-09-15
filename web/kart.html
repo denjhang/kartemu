@@ -843,18 +843,23 @@ try {
     for (const r of race.records) {
       const t = r.trace;
       if (Array.isArray(t.s)) continue;
-      t.s = [];
+      t.s = []; t.legacy = true;   // 旧格式: b 大小喷混记, AI 按槽位自适应
       for (let i = 0; i < t.x.length; i++) {
         const h0 = t.h[Math.max(0, i - 1)], h1 = t.h[Math.min(t.h.length - 1, i + 1)];
         let dh = h1 - h0;
         dh = Math.abs(((dh % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-        t.s.push(dh > 0.05 ? 'a' : '-');   // 0.2s 内转头 >0.05rad ≈ 漂移过弯
+        // 速度突增(0.1s 内 +2.5m/s 以上)= 疑似喷气段
+        const dv = i > 0 ? t.v[i] - t.v[i - 1] : 0;
+        t.s.push(dh > 0.05 ? 'a' : (dv > 2.5 ? 'b' : '-'));   // 漂移过弯 / 疑似喷气
       }
       t.g = t.g || [];
     }
   }
   const al = JSON.parse(localStorage.getItem('kartemu_ailaps_v1'));
   if (Array.isArray(al)) race.aiLaps = al.slice(0, 50);
+  // 中等格式(有 s 但无大喷 B 标记)同样视为大小喷混记的 legacy
+  for (const r of race.records)
+    if (r.trace && Array.isArray(r.trace.s) && !r.trace.s.includes('B')) r.trace.legacy = true;
 } catch (e) {}
 function saveLaps() {
   race.records.sort((a, b) => a.ms - b.ms);
@@ -1457,13 +1462,15 @@ function updateAIs(dt) {
     }
     if (t.s && ai.state === 0) {
       const sSamp = t.s[idx];
-      if (sSamp === 'B' && ai.slots[0] === 6) {
-        // 大喷样本且有 N2O 槽: 消耗槽位放大喷(与玩家 Ctrl 同规则)
+      const wantBig = sSamp === 'B' || (sSamp === 'b' && t.legacy);
+      // legacy 混记 b: 有槽放大喷(大喷必须满气/耗 N2O), 没槽降级小喷
+      // 新格式: B=大喷(需槽, 无槽降级小喷), b=纯小喷(不占槽)
+      const canBig = ai.slots[0] === 6;
+      if (wantBig && canBig) {
         ai.slots.shift(); ai.slots.push(-1);
         ai.state = 3; ai.stateMs = 3000;
-        sfxPlay('booster', { volume: aiVol(ai.x, ai.z) * 0.9 });   // 距离衰减喷气声
-      } else if (sSamp === 'b' || (sSamp === 'B' && ai.slots[0] !== 6)) {
-        // 小喷样本(或没槽的大喷降级): 小喷不占槽位, 与玩家连喷同规则
+        sfxPlay('booster', { volume: aiVol(ai.x, ai.z) * 0.9 });
+      } else if (sSamp === 'b' || sSamp === 'B' || (wantBig && ai.speed > 3)) {
         ai.boostT = Math.max(ai.boostT || 0, 0.35);
       }
     }
@@ -1535,7 +1542,8 @@ function updateAIs(dt) {
       if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [], s: [] };
       ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
-      ai.buf.s.push(ai.state !== 0 ? 'b' : driftSamp ? 'a' : '-');
+      ai.buf.s.push(ai.state === 3 ? 'B' : (ai.state === 2 || ai.boostT > 0) ? 'b'
+        : driftSamp ? 'a' : '-');
     }
   }
   // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4); 礼仪期规则见 grace
