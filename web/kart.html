@@ -158,6 +158,10 @@
       <option value="f10">f10 站立 2.0s</option>
       <option value="f11">f11 走路 0.67s</option>
     </select></label>
+  <div>
+    <button id="lapClear" style="font:12px monospace; padding:2px 8px; cursor:pointer;"
+            title="清空全部圈记录与最快圈">清空圈记录</button>
+  </div>
   <div style="color:#9ab">↑↓ 油门/倒车 · ←→ 转向 · Ctrl 喷火(N2O) · R 回出生点</div>
   </div>
 </div>
@@ -303,6 +307,9 @@ const ROUTE = await (await fetch('track/route.json')).json();
   for (const f of ROUTE.frames) f.p[1] = (f.p[1] - yMin) * 0.25;
 }
 const FR = ROUTE.frames;
+// 检查点(官方城镇高速 gates 语义: 顺序正向通过, 全过成绩才有效):
+// 起跑线外 3 个检查点 = FR 的 25%/50%/75% 帧
+const CP_FR = [94, 188, 282];
 // ---- 小地图(右侧): 官方布局, 赛道中心线 + 自车位置; 图下方显示坐标(报错用) ----
 const mmCanvas = document.getElementById('minimap');
 const mmCtx = mmCanvas.getContext('2d');
@@ -619,6 +626,21 @@ const SPAWN = { x: FR[SPAWN_FR].p[0], z: FR[SPAWN_FR].p[2], heading: Math.atan2(
   bar.rotation.y = Math.atan2(r[0], r[1]) + Math.PI / 2;
   scenery.add(bar);
 }
+// 检查点门架 x3(蓝梁, 顺序正向通过, 全过成绩才有效)
+for (const cpIdx of CP_FR) {
+  const f = FR[cpIdx], r = latRight(f.f);
+  const postGeo = new THREE.CylinderGeometry(0.15, 0.15, 7, 8);
+  const postMat = lambert(0xd8dde2);
+  for (const side of [1, -1]) {
+    const post = new THREE.Mesh(postGeo, postMat);
+    post.position.set(f.p[0] + r[0] * (ROAD_HALF + 0.5) * side, f.p[1] + 3.5, f.p[2] + r[1] * (ROAD_HALF + 0.5) * side);
+    scenery.add(post);
+  }
+  const bar = new THREE.Mesh(new THREE.BoxGeometry(ROAD_HALF * 2 + 1, 0.5, 0.5), lambert(0x3377cc));
+  bar.position.set(f.p[0], f.p[1] + 7, f.p[2]);
+  bar.rotation.y = Math.atan2(r[0], r[1]) + Math.PI / 2;
+  scenery.add(bar);
+}
 // 树: 沿路线两侧随机散布
 {
   let seed = 7;
@@ -757,6 +779,7 @@ const LAPS_KEY = 'kartemu_laps_v1';
 const race = {
   lap: 0, lapStartMs: null, bestMs: 0, records: [],
   trace: null, recAcc: 0, prevFr: -1, crashN: 0,
+  cp: 0,                       // 下一个应通过的检查点序号(0..CP_FR.length)
 };
 try {
   const s = JSON.parse(localStorage.getItem(LAPS_KEY));
@@ -790,8 +813,14 @@ function updateLapUI() {
 }
 function resetLapProgress() {
   race.lap = 0; race.lapStartMs = null; race.trace = null; race.prevFr = -1;
+  race.cp = 0;
   updateLapUI();
 }
+document.getElementById('lapClear').onclick = () => {
+  race.records = []; race.bestMs = 0;
+  try { localStorage.removeItem(LAPS_KEY); } catch (e) {}
+  updateLapUI();
+};
 window.__race = race;   // 调试句柄
 window.__FR = FR;       // 调试句柄
 // 过线检测: 路线帧号 75%->25% 正穿(速度>0) = 冲线; 反穿撤一圈
@@ -807,9 +836,14 @@ function updateLapCross(frIdx, speed) {
     if (fwd > 60 && back > 60) { race.prevFr = frIdx; return; }   // 检测跳变
     if (speed > 0.5) {
       const p = race.prevFr / N, c = frIdx / N;
+      // 检查点: 顺序正向通过(prev < cp帧 <= cur, 单帧差值小, 无环回歧义)
+      if (race.cp < CP_FR.length) {
+        const cp = CP_FR[race.cp];
+        if (race.prevFr < cp && frIdx >= cp) race.cp++;
+      }
       if (p > 0.75 && c < 0.25) onLapCross();
       else if (p < 0.25 && c > 0.75 && race.lap > 0) {
-        race.lap--; race.lapStartMs = null; race.trace = null;
+        race.lap--; race.lapStartMs = null; race.trace = null; race.cp = 0;
         updateLapUI();
       }
     }
@@ -821,8 +855,14 @@ function onLapCross() {
   if (race.lapStartMs !== null) {          // lap1 之后的每次冲线 = 完成一圈
     const lapMs = now - race.lapStartMs;
     if (lapMs < 10000) return;             // 毛刺冲线: 不落记录, 计时器不动
-    if (race.trace && race.trace.x.length > 10) commitLap(lapMs);
-    if (race.bestMs === 0 || lapMs < race.bestMs) race.bestMs = lapMs;
+    if (race.cp < CP_FR.length) {
+      // 缺检查点(抄近道/异常穿越): 成绩无效, 不落记录不刷新最快圈
+      race.cp = 0;
+    } else {
+      if (race.trace && race.trace.x.length > 10) commitLap(lapMs);
+      if (race.bestMs === 0 || lapMs < race.bestMs) race.bestMs = lapMs;
+      race.cp = 0;
+    }
   }
   race.lap++;                              // 正向冲线即刻开始 lap1 计时
   race.lapStartMs = now;
