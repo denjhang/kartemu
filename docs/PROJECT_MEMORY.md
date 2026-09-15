@@ -434,3 +434,13 @@ MeshNormalMaterial 的碰撞测试障碍柱,非故障);index.html 赛道页正�
   (rotate(π - heading) 对齐车头向量)。
 - 坐标行双击 → 输入框(X, Z) → 回车瞬移(重置 routeHint 全局搜索, 同步 prevX/prevZ 防误判围栏),
   Esc 取消。
+
+## 2026-09-15: KartSim 新部署侦察(117.87.0.223:3443, mp_sync_v37)
+- KartSim 新部署含**联网模式**: multiplayer.js(147KB) —— WebSocket ws(s)://host/ws + 房间系统。
+- **联机同步是粗快照**, 无新物理参数: 广播 speedKmh/drift(bool)/boost(bool)/boostCode/lap/
+  steer/psteer/wc(轮压缩)/pos+heading+vel, 远端玩家插值渲染。权威物理仍在主包(与我们的
+  deob 同构), **kartspec 资产(LocalTimeAttackParameters-CnGQYfTA.js)与本地镜像逐字节一致,
+  无参数更新**。
+- 参考存档: mirror/mp_sync_v37/(主包 deob 版/multiplayer/bml_ui/kartspec)。
+- 若 kartemu 要做联机: 自建 WebSocket 同步(快照: pos/heading/velDir/speed/drift flag/
+  boost/lap), 不需要他们的引擎。

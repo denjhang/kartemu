@@ -91,6 +91,7 @@
   <canvas id="minimap" width="220" height="150" style="position:fixed; right:12px; top:12px; background:rgba(10,14,20,.55); user-select:none; pointer-events:none;"></canvas>
   <div id="minimapCoord" style="position:fixed; right:12px; top:166px; width:220px; text-align:right; color:#cde; font:11px monospace; text-shadow:0 0 4px #000; user-select:none; pointer-events:auto; cursor:text;" title="双击输入坐标瞬移">坐标加载中…</div>
   <input id="minimapInput" style="position:fixed; right:12px; top:164px; width:220px; display:none; color:#fff; background:#1a2230; border:1px solid #4a5a7a; font:12px monospace; text-align:right;" placeholder="X, Z">
+  <div id="camDbg" style="position:fixed; left:12px; bottom:110px; color:#9cf; font:12px monospace; text-shadow:0 0 4px #000; white-space:pre; user-select:none; pointer-events:none;"></div>
   <div id="driftDbg" style="position:fixed; left:12px; bottom:14px; color:#8f8; font:12px monospace; text-shadow:0 0 4px #000; white-space:pre; user-select:none; pointer-events:none;"></div>
   <div id="tachoHint">tacho: cotton 官方皮肤 1:1(表盘 0-375km/h) · Shift 漂移集气 · Ctrl 大喷 · 尾窗内松油再踩=连喷</div>
   <div>转向 <input id="steer" type="range" min="-1" max="1" step="0.01" value="0">
@@ -1785,6 +1786,15 @@ renderer.setAnimationLoop(() => { try {
     const shiftN = D.shiftN || 0, dirN = D.dirN || 0, oppN = D.oppN || 0;
     const eff = drive.driftSens * (1 + (D.sensBonus || 0))
       * (drive.driftMode === 'v3' ? Math.min(3, 1 + 1.5 * (D.phase === 'active' || D.phase === 'decay' ? D.elapsed : 0)) : 1);
+    const camEl = document.getElementById('camDbg');
+    if (camEl) camEl.textContent =
+      `视角: ${camMode}
+` +
+      `相机: (${camera.position.x.toFixed(1)}, ${camera.position.y.toFixed(1)}, ${camera.position.z.toFixed(1)})
+` +
+      `注视: (${controls.target.x.toFixed(1)}, ${controls.target.y.toFixed(1)}, ${controls.target.z.toFixed(1)})
+` +
+      `车头: ${drive.heading.toFixed(2)}  velDir: ${drive.velDir.toFixed(2)}`;
     const el = document.getElementById('driftDbg');
     if (el) el.textContent =
       `Shift: ${shiftN}  同向键: ${dirN}  反向键: ${oppN}
