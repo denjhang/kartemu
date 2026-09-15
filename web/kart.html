@@ -1047,11 +1047,38 @@ function remapTexture(tex, keys) {
   return nt;
 }
 const AI_KEY = 'kartemu_ai_v1';
-// AI 音效距离衰减: 玩家 60u 内线性衰减(远处小/近处大)
+// AI 音效距离衰减: 听音中心 = 玩家(观战时 = 被观战 AI), 60u 内线性衰减
+function listenerPos() {
+  if (typeof spectate !== 'undefined' && spectate) return { x: spectate.x, z: spectate.z };
+  if (kartRoot) return { x: kartRoot.position.x, z: kartRoot.position.z };
+  return null;
+}
 function aiVol(x, z) {
-  if (!kartRoot) return 0;
-  const d = Math.hypot(x - kartRoot.position.x, z - kartRoot.position.z);
+  const L = listenerPos();
+  if (!L) return 0;
+  const d = Math.hypot(x - L.x, z - L.z);
   return Math.max(0, 1 - d / 60);
+}
+// AI 循环音效管理(引擎/漂移/大喷/小喷 各自独立循环, 增益随距离与状态实时调)
+function aiLoopSound(ai, key, bufName) {
+  if (!SFX.ctx || !SFX.buffers[bufName]) return null;
+  if (!ai.snd) ai.snd = {};
+  if (!ai.snd[key]) {
+    const src = SFX.ctx.createBufferSource(), g = SFX.ctx.createGain();
+    src.buffer = SFX.buffers[bufName]; src.loop = true;
+    g.gain.value = 0;
+    src.connect(g).connect(SFX.ctx.destination);
+    src.start();
+    ai.snd[key] = { src, g };
+  }
+  return ai.snd[key];
+}
+function aiStopSounds(ai) {
+  if (!ai.snd) return;
+  for (const k in ai.snd) {
+    try { ai.snd[k].src.stop(); ai.snd[k].g.disconnect(); } catch (e) {}
+  }
+  ai.snd = null;
 }
 const AI_RADIUS = 0.95;
 const aiList = [];
@@ -1180,9 +1207,7 @@ function removeAI() {
   const ai = aiList.pop();
   if (!ai) return;
   if (spectate === ai) spectate = null;   // 观战对象被移除 -> 退回玩家视角
-  if (ai.sndDrift) {
-    try { ai.sndDrift.src.stop(); ai.sndDrift.g.disconnect(); } catch (e) {}
-  }
+  aiStopSounds(ai);
   scene.remove(ai.root);
   scene.remove(ai.skid.mesh);
   ai.skid.geo.dispose();
@@ -1354,7 +1379,7 @@ function updateAIs(dt) {
         if (ai === leader && slow !== ai) {
           aiBanned.add(slow.rec);                 // 惩罚该跑法: 不再被学习
           if (spectate === slow) spectate = null;
-          if (slow.sndDrift) { try { slow.sndDrift.src.stop(); slow.sndDrift.g.disconnect(); } catch (e) {} }
+          aiStopSounds(slow);
           scene.remove(slow.root);
           scene.remove(slow.skid.mesh);
           slow.skid.geo.dispose();
@@ -1457,18 +1482,22 @@ function updateAIs(dt) {
         ai.boostT = Math.max(ai.boostT || 0, 0.35);
       }
     }
-    // 距离衰减音效: 漂移循环声(远处小/近处大), 随漂移样本启停
-    if (SFX.ctx && SFX.buffers.drift) {
-      if (!ai.sndDrift) {
-        const src = SFX.ctx.createBufferSource(), g = SFX.ctx.createGain();
-        src.buffer = SFX.buffers.drift; src.loop = true;
-        g.gain.value = 0;
-        src.connect(g).connect(SFX.ctx.destination);
-        src.start();
-        ai.sndDrift = { src, g };
+    // 距离衰减音效全套(听音中心 = 玩家或被观战 AI):
+    // 引擎(随速) / 漂移循环 / 大喷(booster) / 小喷(boosterDrift)
+    if (SFX.ctx) {
+      const vol = aiVol(ai.x, ai.z);
+      const eng = aiLoopSound(ai, 'eng', 'motor');
+      if (eng) {
+        const x = Math.min(51.2, Math.abs(ai.speed));
+        eng.src.playbackRate.setTargetAtTime(x * 3 / 256 + 0.25, SFX.ctx.currentTime, 0.05);
+        eng.g.gain.setTargetAtTime(vol * Math.min(1, x / 64) * 0.9, SFX.ctx.currentTime, 0.05);
       }
-      const vol = aiVol(ai.x, ai.z) * (driftSamp ? 0.7 : 0);
-      ai.sndDrift.g.gain.setTargetAtTime(vol, SFX.ctx.currentTime, 0.08);
+      const drf = aiLoopSound(ai, 'drf', 'drift');
+      if (drf) drf.g.gain.setTargetAtTime(driftSamp ? vol * 0.7 : 0, SFX.ctx.currentTime, 0.08);
+      const big = aiLoopSound(ai, 'bstBig', 'booster');
+      if (big) big.g.gain.setTargetAtTime(ai.state === 3 ? vol * 0.8 : 0, SFX.ctx.currentTime, 0.05);
+      const mini = aiLoopSound(ai, 'bstMini', 'boosterDrift');
+      if (mini) mini.g.gain.setTargetAtTime(ai.state === 2 || ai.boostT > 0 ? vol * 0.7 : 0, SFX.ctx.currentTime, 0.05);
     }
     ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
     ai.x += Math.sin(ai.velDir) * ai.speed * dt;
