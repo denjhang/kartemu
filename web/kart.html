@@ -102,6 +102,13 @@
   </div>
   <canvas id="minimap" width="220" height="150" style="position:fixed; right:12px; top:12px; background:rgba(10,14,20,.55); user-select:none; pointer-events:none;"></canvas>
   <div id="minimapCoord" style="position:fixed; right:12px; top:166px; width:220px; text-align:right; color:#cde; font:11px monospace; text-shadow:0 0 4px #000; user-select:none; pointer-events:auto; cursor:text;" title="双击输入坐标瞬移">坐标加载中…</div>
+  <!-- 排名牌(官方 lapinfo 同款样式语言: 深色半透明板+大号数字; 小地图下方) -->
+  <div id="lapRank" style="position:fixed; right:12px; top:186px; width:220px; padding:3px 10px 5px;
+       background:rgba(8,12,20,.55); border-radius:8px; color:#fff; font:12px/1.5 monospace;
+       text-align:right; text-shadow:0 1px 2px #000; user-select:none; pointer-events:none; display:none;">
+    <span style="font:bold 24px/1 monospace; color:#ffd200;" id="rankPos">1</span><span id="rankTotal" style="color:#9ab"> / 1</span>
+    <div id="rankList" style="text-align:right; color:#cde;"></div>
+  </div>
   <input id="minimapInput" style="position:fixed; right:12px; top:164px; width:220px; display:none; color:#fff; background:#1a2230; border:1px solid #4a5a7a; font:12px monospace; text-align:right;" placeholder="X, Z">
   <div id="camDbg" style="position:fixed; left:12px; bottom:110px; color:#9cf; font:12px monospace; text-shadow:0 0 4px #000; white-space:pre; user-select:none; pointer-events:none;"></div>
   <div id="driftDbg" style="position:fixed; left:12px; bottom:14px; color:#8f8; font:12px monospace; text-shadow:0 0 4px #000; white-space:pre; user-select:none; pointer-events:none;"></div>
@@ -975,6 +982,12 @@ function remapTexture(tex, keys) {
   return nt;
 }
 const AI_KEY = 'kartemu_ai_v1';
+// AI 音效距离衰减: 玩家 60u 内线性衰减(远处小/近处大)
+function aiVol(x, z) {
+  if (!kartRoot) return 0;
+  const d = Math.hypot(x - kartRoot.position.x, z - kartRoot.position.z);
+  return Math.max(0, 1 - d / 60);
+}
 const AI_RADIUS = 0.95;
 const aiList = [];
 let aiAdding = false;
@@ -1097,6 +1110,9 @@ async function addAI() {
 function removeAI() {
   const ai = aiList.pop();
   if (!ai) return;
+  if (ai.sndDrift) {
+    try { ai.sndDrift.src.stop(); ai.sndDrift.g.disconnect(); } catch (e) {}
+  }
   scene.remove(ai.root);
   scene.remove(ai.skid.mesh);
   ai.skid.geo.dispose();
@@ -1110,6 +1126,23 @@ function resetAllToGrid() {
 }
 document.getElementById('aiAdd').onclick = addAI;
 document.getElementById('aiDel').onclick = removeAI;
+// 排名(官方 lapinfo 样式语言): 进度 = 圈数 + 圈内比例; 5Hz 刷新(非每帧 DOM 写入)
+function updateRankUI() {
+  const el = document.getElementById('lapRank');
+  if (!el || !kartRoot) return;
+  const N = FR.length;
+  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N }];
+  for (const ai of aiList)
+    list.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
+                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0) });
+  list.sort((a, b) => b.prog - a.prog);
+  const myRank = list.findIndex(e => e.name === '你') + 1;
+  el.style.display = race.started || race.lap > 0 ? 'block' : 'none';
+  document.getElementById('rankPos').textContent = myRank;
+  document.getElementById('rankTotal').textContent = ' / ' + list.length;
+  document.getElementById('rankList').innerHTML = list
+    .map((e, i) => `<div><span style="color:${e.col}">●</span> ${i + 1}. ${e.name}</div>`).join('');
+}
 
 // AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
 function aiNearestTrace(ai) {
@@ -1166,7 +1199,7 @@ function aiFinishLap(ai, lapMs) {
     const cum = [0];
     for (let i = 1; i < t.x.length; i++)
       cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
-    ai.rec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, cum, total: cum[cum.length - 1] } };
+    ai.rec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total: cum[cum.length - 1] } };
     ai.bestMs = Math.round(lapMs);
     ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
   }
@@ -1261,9 +1294,10 @@ function updateAIs(dt) {
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
     // ---- 资源规则与玩家完全相同 ----
-    // 集气: 漂移中按漂移时长积累(玩家 5-8 次最佳化漂移集满 4300 的同标度)
+    // 集气: 完全跟随记录的漂移通道(s) —— 包括直线路段的左右快拉('t' 触发期样本),
+    // 玩家怎么集 AI 就怎么集; 速率标定同玩家(强漂移 0.6s ≈ 1/6 条)
     if (driftSamp && ai.speed > 0) {
-      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + 700 * dt);
+      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + 1000 * dt);
       if (ai.gauge >= OFFICIAL.driftMaxGauge) {
         ai.gauge = 0;
         const slot = ai.slots.indexOf(-1);
@@ -1278,6 +1312,20 @@ function updateAIs(dt) {
     if (t.s && t.s[idx] === 'b' && ai.state === 0 && ai.slots[0] === 6) {
       ai.slots.shift(); ai.slots.push(-1);
       ai.state = 3; ai.stateMs = 3000;
+      sfxPlay('booster', { volume: aiVol(ai.x, ai.z) * 0.9 });   // 距离衰减喷气声
+    }
+    // 距离衰减音效: 漂移循环声(远处小/近处大), 随漂移样本启停
+    if (SFX.ctx && SFX.buffers.drift) {
+      if (!ai.sndDrift) {
+        const src = SFX.ctx.createBufferSource(), g = SFX.ctx.createGain();
+        src.buffer = SFX.buffers.drift; src.loop = true;
+        g.gain.value = 0;
+        src.connect(g).connect(SFX.ctx.destination);
+        src.start();
+        ai.sndDrift = { src, g };
+      }
+      const vol = aiVol(ai.x, ai.z) * (driftSamp ? 0.7 : 0);
+      ai.sndDrift.g.gain.setTargetAtTime(vol, SFX.ctx.currentTime, 0.08);
     }
     ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
     ai.x += Math.sin(ai.velDir) * ai.speed * dt;
@@ -1311,13 +1359,14 @@ function updateAIs(dt) {
         f.scale.set(1, len / f.userData.baseLen, 1);
       }
     });
-    // 自录制(0.1s, 与玩家采样同构)
+    // 自录制(0.1s, 与玩家采样同构, 含漂移通道 s => AI 学自己的圈也继承集气行为)
     ai.recAcc += dt;
     if (ai.recAcc >= 0.1) {
       ai.recAcc -= 0.1;
-      if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [] };
+      if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [], s: [] };
       ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
+      ai.buf.s.push(driftSamp ? 'a' : '-');
     }
   }
   // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4); 礼仪期规则见 grace
@@ -1339,13 +1388,17 @@ function updateAIs(dt) {
         Q.ai.speed *= 0.6;
         continue;
       }
-      const px = withPlayer ? nx * push * 0.5 : nx * push / 2, pz = withPlayer ? nz * push * 0.5 : nz * push / 2;
-      A.x -= px; A.z -= pz; B.x += px; B.z += pz;
+      // 速度优势: 谁快谁占优 —— 分离量与动量损失按速度加权
+      // (慢的一方被推得更远、掉速更多; 快的一方几乎无损)
+      const va = Math.hypot(A.vx, A.vz), vb = Math.hypot(B.vx, B.vz);
+      const wA = vb / (va + vb + 0.01), wB = 1 - wA;   // wA = A 承担比例(越慢越大)
+      A.x -= nx * push * wA; A.z -= nz * push * wA;
+      B.x += nx * push * wB; B.z += nz * push * wB;
       const rv = (B.vx - A.vx) * nx + (B.vz - A.vz) * nz;
       if (rv < 0) {
         const imp = -rv * 0.7;
-        A.vx -= nx * imp; A.vz -= nz * imp;
-        B.vx += nx * imp; B.vz += nz * imp;
+        A.vx -= nx * imp * wB; A.vz -= nz * imp * wB;   // 快的一方动量损失小
+        B.vx += nx * imp * wA; B.vz += nz * imp * wA;   // 慢的一方被撞得更狠
         if (Math.abs(rv) > 3 && (A.player || B.player)) {
           if (performance.now() - SFX.lastCrash > 400) {
             SFX.lastCrash = performance.now();
@@ -2253,6 +2306,10 @@ renderer.setAnimationLoop(() => { try {
       race.startedAtMs = performance.now();
     }
     updateAIs(dt);
+    { // 排名牌 5Hz 刷新
+      updateRankUI.acc = (updateRankUI.acc || 0) + dt;
+      if (updateRankUI.acc > 0.2) { updateRankUI.acc = 0; updateRankUI(); }
+    }
     let snapped = false;
     if (drive.airY < 0.9) {
       // 前后帧都对"当前最近路段"测量 —— 此前 dPrev 用旧参照, 弯道/近路段区域参照跳变
