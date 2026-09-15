@@ -88,6 +88,16 @@
   </div>
   <div id="itemSlot"><i class="icon"></i></div>
   <div id="boostGauge"><i class="fill"></i><i class="marker"></i><i class="fullov"></i></div>
+  <!-- 观战虚拟按键(集气条下方): 显示 AI 观战视角的虚拟操作 -->
+  <div id="aiKeys" style="position:fixed; left:50%; bottom:36px; transform:translateX(-50%);
+       display:none; gap:4px; user-select:none; pointer-events:none;">
+    <span id="kUp"    style="display:inline-block; min-width:22px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">↑</span>
+    <span id="kLeft"  style="display:inline-block; min-width:22px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">←</span>
+    <span id="kDown"  style="display:inline-block; min-width:22px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">↓</span>
+    <span id="kRight" style="display:inline-block; min-width:22px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">→</span>
+    <span id="kShift" style="display:inline-block; min-width:34px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">Shift</span>
+    <span id="kCtrl"  style="display:inline-block; min-width:34px; text-align:center; padding:2px 4px; background:rgba(255,255,255,.10); border-radius:4px; color:rgba(255,255,255,.35);">Ctrl</span>
+  </div>
   <!-- 圈数牌(官方 TimeAttack lapinfo: myLap/totalLap + timeinfo/bestinfo, deob vT L13177/dT L13085)
        顶部居中黑色半透明板 + 大号黄色当前圈数; 无圈数上限 -> 只显示当前圈 + 本圈用时 + 最快圈 -->
   <div id="lapinfo" style="position:fixed; left:50%; top:10px; transform:translateX(-50%);
@@ -107,7 +117,7 @@
        background:rgba(8,12,20,.55); border-radius:8px; color:#fff; font:12px/1.5 monospace;
        text-align:right; text-shadow:0 1px 2px #000; user-select:none; pointer-events:none; display:none;">
     <span style="font:bold 24px/1 monospace; color:#ffd200;" id="rankPos">1</span><span id="rankTotal" style="color:#9ab"> / 1</span>
-    <div id="rankList" style="text-align:right; color:#cde;"></div>
+    <div id="rankList" style="text-align:right; color:#cde; pointer-events:auto; cursor:pointer;" title="双击 AI 车手切换观战视角(再双击或 Esc 退回)"></div>
   </div>
   <input id="minimapInput" style="position:fixed; right:12px; top:164px; width:220px; display:none; color:#fff; background:#1a2230; border:1px solid #4a5a7a; font:12px monospace; text-align:right;" placeholder="X, Z">
   <div id="camDbg" style="position:fixed; left:12px; bottom:110px; color:#9cf; font:12px monospace; text-shadow:0 0 4px #000; white-space:pre; user-select:none; pointer-events:none;"></div>
@@ -765,6 +775,7 @@ addEventListener('keydown', e => {
   keys[e.key] = true;
   if (e.key.startsWith('Arrow') || e.key === 'Control' || e.key === ' ') e.preventDefault();
   if (e.key === 'r' || e.key === 'R') respawnToSpawn();
+  if (e.key === 'Escape' && typeof spectate !== 'undefined') spectate = null;   // 退出观战
 });
 addEventListener('keyup', e => { keys[e.key] = false; });
 // 焦点丢失(alt-tab/点击外部)时 keyup 丢失 -> 残留按键卡死方向, 失焦即清空
@@ -1009,6 +1020,7 @@ function aiVol(x, z) {
 const AI_RADIUS = 0.95;
 const aiList = [];
 let aiAdding = false;
+let aiWanted = 0;         // 持久化: 期望的 AI 数量(刷新页面后自动补齐)
 let aiAvoidList = null;   // 懒构建: solidColliders + 障碍柱
 window.__aiList = aiList; // 调试句柄
 function updateAiHud() {
@@ -1124,10 +1136,13 @@ async function addAI() {
     updateAiHud();
   } catch (e) { console.error('addAI failed', e); }
   aiAdding = false;
+  saveAiCount();
+  if (aiWanted > aiList.length) addAI();   // 持久化补齐: 还差几台继续加
 }
 function removeAI() {
   const ai = aiList.pop();
   if (!ai) return;
+  if (spectate === ai) spectate = null;   // 观战对象被移除 -> 退回玩家视角
   if (ai.sndDrift) {
     try { ai.sndDrift.src.stop(); ai.sndDrift.g.disconnect(); } catch (e) {}
   }
@@ -1142,31 +1157,55 @@ function resetAllToGrid() {
   window.respawnToSpawn && window.respawnToSpawn();
   race.started = false;
 }
-document.getElementById('aiAdd').onclick = addAI;
-document.getElementById('aiDel').onclick = removeAI;
+document.getElementById('aiAdd').onclick = () => { aiWanted = Math.min(8, aiList.length + 1); addAI(); };
+document.getElementById('aiDel').onclick = () => { removeAI(); aiWanted = aiList.length; saveAiCount(); };
+// 数量持久化: 保存期望数量, 刷新页面后自动补齐(需要已有圈记录可学习)
+function saveAiCount() {
+  try { localStorage.setItem(AI_KEY, String(aiWanted)); } catch (e) {}
+}
+try {
+  const savedN = parseInt(localStorage.getItem(AI_KEY)) || 0;
+  if (savedN > 0 && race.records.length > 0) {
+    aiWanted = Math.min(savedN, 8);
+    addAI();   // addAI 成功后若 aiWanted 未补齐会自动续加
+  }
+} catch (e) {}
 // 排名(官方 lapinfo 样式语言): 进度 = 圈数 + 圈内比例; 5Hz 刷新(非每帧 DOM 写入)
+// 排名(官方 lapinfo 样式语言): 进度 = 圈数 + 圈内比例; 5Hz 刷新(非每帧 DOM 写入)
+let spectate = null;   // 观战的 AI(双击排行榜切换, Esc 退出)
 function updateRankUI() {
   const el = document.getElementById('lapRank');
   if (!el || !kartRoot) return;
   const N = FR.length;
   // 喷气状态公示(官方排名牌语义: 防作弊/公开透明): 大喷=消耗N2O槽, 小喷=起步/连喷
   const pState = drive.state === 3 ? '大喷' : drive.state === 2 ? '小喷' : '';
-  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N, st: pState }];
+  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N, st: pState, ai: null }];
   for (const ai of aiList) {
     const st = ai.state === 3 ? '大喷' : ai.boostT > 0 ? '小喷' : '';
     list.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
-                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0), st });
+                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0),
+                st, ai });
   }
   list.sort((a, b) => b.prog - a.prog);
-  const myRank = list.findIndex(e => e.name === '你') + 1;
+  const myRank = list.findIndex(e => !e.ai) + 1;
   el.style.display = race.started || race.lap > 0 ? 'block' : 'none';
   document.getElementById('rankPos').textContent = myRank;
   document.getElementById('rankTotal').textContent = ' / ' + list.length;
   document.getElementById('rankList').innerHTML = list
-    .map((e, i) => `<div><span style="color:${e.col}">●</span> ${i + 1}. ${e.name}` +
+    .map((e, i) => `<div data-ai="${e.ai ? aiList.indexOf(e.ai) : -1}"
+      style="background:${spectate && e.ai === spectate ? 'rgba(255,210,0,.18)' : 'transparent'}; border-radius:3px;">
+      <span style="color:${e.col}">●</span> ${i + 1}. ${e.name}` +
       (e.st ? ` <span style="color:${e.st === '大喷' ? '#ff5533' : '#ffd200'}">${e.st}</span>` : '') + `</div>`)
     .join('');
 }
+// 双击排行榜行 = 观战该 AI(再次双击同行/Esc 退回)
+document.getElementById('rankList').addEventListener('dblclick', e => {
+  const row = e.target.closest('[data-ai]');
+  if (!row) return;
+  const idx = parseInt(row.dataset.ai);
+  const ai = idx >= 0 ? aiList[idx] : null;
+  if (ai) spectate = spectate === ai ? null : ai;
+});
 
 // AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
 function aiNearestTrace(ai) {
@@ -1385,6 +1424,10 @@ function updateAIs(dt) {
         f.scale.set(1, len / f.userData.baseLen, 1);
       }
     });
+    // 虚拟按键(观战 HUD 用): 油门/刹车/转向/漂移/喷气
+    ai.ui = { up: ai.speed < vTgt, down: vTgt < ai.speed - 1,
+              left: ai.steer > 0.25, right: ai.steer < -0.25,
+              shift: driftSamp, ctrl: ai.state === 3 };
     // 自录制(0.1s, 与玩家采样同构, 含漂移通道 s => AI 学自己的圈也继承集气行为)
     ai.recAcc += dt;
     if (ai.recAcc >= 0.1) {
@@ -2493,9 +2536,29 @@ renderer.setAnimationLoop(() => { try {
       if (w) apply(w, (i < 2) ? steerRot.clone().multiply(spin) : spin);
     });
   }
-  // 视角更新
+  // 观战虚拟按键 HUD(集气条下方): 展示被观战 AI 的油门/刹车/转向/漂移/喷气
+const KEY_IDS = { up: 'kUp', down: 'kDown', left: 'kLeft', right: 'kRight', shift: 'kShift', ctrl: 'kCtrl' };
+function updateAiKeysHud(sp) {
+  const el = document.getElementById('aiKeys');
+  if (!el) return;
+  el.style.display = sp ? 'block' : 'none';
+  if (!sp) return;
+  const u = sp.ui || {};
+  for (const k in KEY_IDS) {
+    const node = document.getElementById(KEY_IDS[k]);
+    if (!node) continue;
+    const on = !!u[k];
+    node.style.background = on ? 'rgba(255,210,0,.85)' : 'rgba(255,255,255,.10)';
+    node.style.color = on ? '#20242c' : 'rgba(255,255,255,.35)';
+  }
+}
+// 视角更新
   if (kartRoot) {
-    const p = kartRoot.position, f = drive.heading;
+    // 观战模式: 相机跟随目标 AI(Esc/再双击退回)
+    const sp = (spectate && aiList.includes(spectate)) ? spectate : null;
+    const p = sp ? sp.root.position : kartRoot.position;
+    const f = sp ? sp.heading : drive.heading;
+    updateAiKeysHud(sp);
     if (camMode === 'follow') {
       // 原版追逐: 相机锁定车头方向, 位于车尾后上方, 转弯跟着转
       const cp = Math.cos(followCam.pitch), y = followCam.yawOff + f;
