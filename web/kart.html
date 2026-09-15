@@ -1241,7 +1241,6 @@ try {
   }
 } catch (e) {}
 // 排名(官方 lapinfo 样式语言): 进度 = 圈数 + 圈内比例; 5Hz 刷新(非每帧 DOM 写入)
-// 排名(官方 lapinfo 样式语言): 进度 = 圈数 + 圈内比例; 5Hz 刷新(非每帧 DOM 写入)
 let spectate = null;   // 观战的 AI(双击排行榜切换, Esc 退出)
 function updateRankUI() {
   const el = document.getElementById('lapRank');
@@ -1277,6 +1276,34 @@ document.getElementById('rankList').addEventListener('dblclick', e => {
   if (ai) spectate = spectate === ai ? null : ai;
 });
 
+// AI 完成一圈: 录制轨迹 vs 现有参考 —— 更快则替换(淘汰慢路径);
+// 玩家最快圈比自己参考快 => 改学玩家(结合玩家最佳水平)
+// 完整性护栏: 自录制轨迹须覆盖 >=80% 圈长才可晋级, 半截轨迹(毛刺环回录到的)
+// 一旦晋级, AI 会绕小圈死转、圈数暴涨、淘汰错乱(观战第一名完赛卡死根因)
+function aiFinishLap(ai, lapMs) {
+  const t = ai.buf;
+  ai.buf = null;
+  if (!t || t.x.length < 10 || lapMs < 5000) return;
+  race.aiLaps.push({ name: ai.name, col: `rgb(${DYE[ai.dyeId].base})`,
+                     ms: Math.round(lapMs), ts: Date.now() });
+  if (race.aiLaps.length > 50) race.aiLaps.shift();
+  try { localStorage.setItem('kartemu_ailaps_v1', JSON.stringify(race.aiLaps)); } catch (e) {}
+  const improved = lapMs < (ai.bestMs || Infinity);
+  if (improved) {
+    const cum = [0];
+    for (let i = 1; i < t.x.length; i++)
+      cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
+    const total = cum[cum.length - 1];
+    if (total < window.__FR.length * 10 * 0.8) { updateAiHud(); return; }
+    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total } };
+    ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
+    ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
+  }
+  // 玩家跑出更快圈(非黑名单跑法) => 改学玩家
+  const learn = race.records.find(r => !aiBanned.has(r));
+  if (learn && learn.ms < ai.rec.ms) { ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; }
+  updateAiHud();
+}
 // AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
 function aiNearestTrace(ai) {
   const t = ai.rec.trace, n = t.x.length;
@@ -1350,33 +1377,36 @@ function updateAIs(dt) {
     const idx = aiNearestTrace(ai);
     ai.hintTr = idx;
     // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
-    // 注意: 发车位在轨迹起点线后方, 起步瞬间的第一次环回只是"开始计时",
-    // 不是完成圈 —— 淘汰/学习只在真实完成圈(lapT0 已有计时)时触发
-    const finished = ai.lapT0 !== null;
+    // 完成圈双门槛: lapT0 已开表 + 自录制足够长(>=300 样本 ≈ 30s 行驶)。
+    // 半截轨迹若被当圈晋级, AI 会绕小圈死转、圈数暴涨、淘汰错乱(卡死根因)。
+    const finished = ai.lapT0 !== null && ai.buf && ai.buf.x.length > 300;
     if (ai.prevTrIdx > n * 0.75 && idx < n * 0.25) {
-      ai.lap++;
-      if (finished) aiFinishLap(ai, performance.now() - ai.lapT0);
-      ai.lapT0 = performance.now();
-      // 末位淘汰(前三保留): 领头 AI 完成真实圈时, 淘汰进度最慢者; 其跑法入黑名单(惩罚)
-      if (finished && aiList.length > 3) {
-        const prog = a => a.lap + a.hintTr / Math.max(1, a.rec.trace.x.length);
-        let leader = aiList[0], slow = aiList[0];
-        for (const o of aiList) {
-          if (prog(o) > prog(leader)) leader = o;
-          if (prog(o) < prog(slow)) slow = o;
-        }
-        if (ai === leader && slow !== ai) {
-          aiBanned.add(slow.rec);                 // 惩罚该跑法: 不再被学习
-          if (spectate === slow) spectate = null;
-          aiStopSounds(slow);
-          scene.remove(slow.root);
-          scene.remove(slow.skid.mesh);
-          slow.skid.geo.dispose();
-          aiList.splice(aiList.indexOf(slow), 1);
-          aiWanted = aiList.length; saveAiCount(); updateAiHud();
-          break;                                  // 名单已变, 本帧停止遍历
+      if (finished) {
+        ai.lap++;
+        aiFinishLap(ai, performance.now() - ai.lapT0);
+        // 末位淘汰(前三保留): 领头 AI 完成真实圈时, 淘汰进度最慢者; 跑法入黑名单
+        if (aiList.length > 3) {
+          const prog = a => a.lap + a.hintTr / Math.max(1, a.rec.trace.x.length);
+          let leader = aiList[0], slow = aiList[0];
+          for (const o of aiList) {
+            if (prog(o) > prog(leader)) leader = o;
+            if (prog(o) < prog(slow)) slow = o;
+          }
+          if (ai === leader && slow !== ai) {
+            aiBanned.add(slow.rec);               // 惩罚该跑法: 不再被学习
+            if (spectate === slow) spectate = null;
+            aiStopSounds(slow);
+            scene.remove(slow.root);
+            for (const s of slow.skids) { scene.remove(s.mesh); s.geo.dispose(); }
+            aiList.splice(aiList.indexOf(slow), 1);
+            aiWanted = aiList.length; saveAiCount(); updateAiHud();
+            break;                                // 名单已变, 本帧停止遍历
+          }
         }
       }
+      // 每次环回都重开计时与录制(含毛刺环回)
+      ai.lapT0 = performance.now();
+      ai.buf = null; ai.recAcc = 0;
     }
     ai.prevTrIdx = idx;
     // 前方巡航点(弧长 lookahead + 车道横移)
