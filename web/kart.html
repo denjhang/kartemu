@@ -852,7 +852,16 @@ try {
         const dv = i > 0 ? t.v[i] - t.v[i - 1] : 0;
         t.s.push(dh > 0.05 ? 'a' : (dv > 2.5 ? 'b' : '-'));   // 漂移过弯 / 疑似喷气
       }
-      t.g = t.g || [];
+      // 推断补全集气曲线: 漂移样本积累(玩家 5-8 次漂移集满同标度), 大喷样本清零
+      if (!t.g || !t.g.length) {
+        t.g = []; let g = 0;
+        for (let i = 0; i < t.s.length; i++) {
+          const c = t.s[i];
+          if (c === 'a' || c === 't' || c === 'd') g = Math.min(4300, g + 100);
+          if (c === 'B') g = 0;   // 大喷 = 消耗槽位, 集气清零重新积累
+          t.g.push(Math.round(g));
+        }
+      }
       // 旧格式合成倾斜角: roll ≈ atan(横摆角速度×速度/g), 漂移侧倾由此估算
       t.r = [];
       for (let i = 0; i < t.x.length; i++) {
@@ -908,7 +917,7 @@ function resetLapProgress() {
     ai.hintFr = routeNearest(ai.x, ai.z, -1);
     ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
     // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0; ai.prevG = undefined;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
@@ -966,13 +975,14 @@ function updateLapCross(frIdx, speed) {
       }
     }
   }
-  race.prevFr = frIdx;
   // 累计里程(排名): 正向加/反向减(跳变闸已在上方拦截), 冲线即刻参与排名
+  // 注意: 差值必须用更新前的 prevFr 计算(放在赋值之后恒为0 => 玩家锁死第1的根因)
   {
     const fwd2 = (frIdx - race.prevFr + N) % N;
     const back2 = (race.prevFr - frIdx + N) % N;
     if (!(fwd2 > 60 && back2 > 60)) race.dist += fwd2 <= N / 2 ? fwd2 : -back2;
   }
+  race.prevFr = frIdx;
 }
 function onLapCross() {
   const now = performance.now();
@@ -1290,7 +1300,8 @@ document.getElementById('rankList').addEventListener('dblclick', e => {
   const row = e.target.closest('[data-ai]');
   if (!row) return;
   const idx = parseInt(row.dataset.ai);
-  const ai = idx >= 0 ? aiList[idx] : null;
+  if (idx < 0) { spectate = null; return; }   // 双击玩家行 = 退回玩家视角
+  const ai = aiList[idx] || null;
   if (ai) spectate = spectate === ai ? null : ai;
 });
 
@@ -1506,9 +1517,18 @@ function updateAIs(dt) {
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
     // ---- 资源规则与玩家完全相同 ----
-    // 集气: 完全跟随记录的漂移通道(s) —— 包括直线路段的左右快拉('t' 触发期样本),
-    // 玩家怎么集 AI 就怎么集; 速率标定同玩家(强漂移 0.6s ≈ 1/6 条)
-    if (driftSamp && ai.speed > 0) {
+    // 集气: 如实复放记录的集气曲线 g(玩家集到多少 AI 就多少, 含直线快拉),
+    // 记录中集气骤降(满->低) = 玩家当时获得了一个 N2O 槽, AI 同步获得;
+    // 无 g 的极老数据才退回按漂移样本积累
+    if (t.g && t.g.length) {
+      const cur = Math.max(0, t.g[idx] || 0);
+      if (ai.prevG !== undefined && ai.prevG - cur > 2000) {
+        const slot = ai.slots.indexOf(-1);
+        if (slot >= 0) ai.slots[slot] = 6;
+      }
+      ai.prevG = cur;
+      ai.gauge = cur;
+    } else if (driftSamp && ai.speed > 0) {
       ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + 1000 * dt);
       if (ai.gauge >= OFFICIAL.driftMaxGauge) {
         ai.gauge = 0;
@@ -1526,6 +1546,7 @@ function updateAIs(dt) {
       const wantBig = sSamp === 'B' || (sSamp === 'b' && t.legacy);
       // legacy 混记 b: 有槽放大喷(大喷必须满气/耗 N2O), 没槽降级小喷
       // 新格式: B=大喷(需槽, 无槽降级小喷), b=纯小喷(不占槽)
+      // 槽位来源 = 记录集气曲线的骤降授予(g 复放), 无槽绝不凭空大喷
       const canBig = ai.slots[0] === 6;
       if (wantBig && canBig) {
         ai.slots.shift(); ai.slots.push(-1);
