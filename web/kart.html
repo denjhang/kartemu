@@ -918,9 +918,9 @@ function resetLapProgress() {
     ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
     // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
     ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
-    ai.gauge = 0; ai.gPend = 0; ai.gElapsed = 0; ai.gWas = false;
+    ai.gauge = 0; ai.prevG = undefined; ai.prevGIdx = -1; ai.prevH = undefined;
     ai.slots = [-1, -1]; ai.state = 0; ai.stateMs = 0; ai.boostT = 0;
-    ai.yawSm = 0; ai.roll = 0; ai.prevRollH = undefined;
+    ai.steer = 0;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
@@ -1124,6 +1124,21 @@ let aiAdding = false;
 let aiWanted = 0;         // 持久化: 期望的 AI 数量(刷新页面后自动补齐)
 let aiAvoidList = null;   // 懒构建: solidColliders + 障碍柱
 const aiBanned = new Set();   // 被淘汰的跑法(参考轨迹黑名单, 不再被任何 AI 学习)
+// 轨迹播放前自检(用户要求: 播放之前先检查这条轨迹原样复放会不会出问题):
+// 各通道长度必须一致、数值在物理合理域内; 不合格的轨迹拒绝作为 AI 参考,
+// 从源头杜绝"复放到一半通道错位 => 集气/喷气/漂移表现与录像不符"。
+function validateTrace(t) {
+  if (!t || !Array.isArray(t.x) || t.x.length < 100) return false;
+  const n = t.x.length;
+  const sameLen = a => !Array.isArray(a) || a.length === n;
+  if (!sameLen(t.z) || !sameLen(t.h) || !sameLen(t.v) || !sameLen(t.cum)) return false;
+  if (t.g && t.g.length !== n) return false;                 // 集气曲线必须逐样本对齐
+  if (t.s && t.s.length !== n) return false;
+  if (!t.h.every(h => typeof h === 'number' && isFinite(h))) return false;
+  if (!t.v.every(v => v >= -10 && v <= 80)) return false;    // 速度物理合理域
+  if (t.g && !t.g.every(g => g >= 0 && g <= OFFICIAL.driftMaxGauge + 1)) return false;
+  return true;
+}
 window.__aiList = aiList; // 调试句柄
 function updateAiHud() {
   document.getElementById('aiAdd').disabled = race.records.length === 0;
@@ -1197,13 +1212,14 @@ async function addAI() {
       lane: (idx % 2 === 0 ? 1 : -1) * (1.5 + Math.floor(idx / 2) * 1.2),
       x: 0, z: 0, y: 0, heading: SPAWN.heading, velDir: SPAWN.heading,
       speed: 0, steer: 0, hintFr: 0,
-      rec: race.records.find(r => !aiBanned.has(r)) || race.records[0],   // 学习玩家最快圈(黑名单跑法除外)
+      rec: race.records.find(r => !aiBanned.has(r) && validateTrace(r.trace)) || null,   // 学习玩家最快圈(黑名单/自检不合格除外)
       bestMs: 0,                     // 自己的历史最快(0=无)
       hintTr: 0, lap: 0, prevTrIdx: 0,
       lapT0: null, recAcc: 0, buf: null,   // 自录制
       // 资源状态与玩家同规则: 集气条 + 双 N2O 槽 + 喷气状态 + 道具数
       gauge: 0, slots: [-1, -1], state: 0, stateMs: 0, item: 0,
     };
+    if (!ai.rec) { aiAdding = false; return; }   // 无一条通过播放自检的录像: 不添加
     // 喷火: port0 三层锥(与玩家同构)
     {
       const rk = root.getObjectByName('ReKart');
@@ -1327,13 +1343,18 @@ function aiFinishLap(ai, lapMs) {
       cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
     const total = cum[cum.length - 1];
     if (total < window.__FR.length * 10 * 0.8) { updateAiHud(); return; }
-    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], r: t.r || [], cum, total } };
+    const nt = { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], r: t.r || [], cum, total };
+    if (!validateTrace(nt)) { updateAiHud(); return; }   // 自检不合格: 不晋级为参考
+    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
-    ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.prevG = undefined; ai.prevGIdx = -1;   // 换参考轨迹后重定位
   }
-  // 玩家跑出更快圈(非黑名单跑法) => 改学玩家
-  const learn = race.records.find(r => !aiBanned.has(r));
-  if (learn && learn.ms < ai.rec.ms) { ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; }
+  // 玩家跑出更快圈(非黑名单且自检合格) => 改学玩家
+  const learn = race.records.find(r => !aiBanned.has(r) && validateTrace(r.trace));
+  if (learn && learn.ms < ai.rec.ms) {
+    ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0;
+    ai.prevG = undefined; ai.prevGIdx = -1;   // 换录像后重置资源复放状态
+  }
   updateAiHud();
 }
 // AI 轨迹最近样本(窗口 ±40; 被撞飞 >30m 全局重找)
@@ -1405,7 +1426,9 @@ function updateAIs(dt) {
       ai.flames.forEach(f => f.visible = false);
       continue;
     }
-    const t = ai.rec.trace, n = t.x.length;
+    const t = ai.rec && ai.rec.trace ? ai.rec.trace : null;
+    if (!t || !t.x.length) { continue; }     // 无合格参考轨迹(自检未过): 本帧跳过
+    const n = t.x.length;
     const idx = aiNearestTrace(ai);
     ai.hintTr = idx;
     // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
@@ -1456,35 +1479,20 @@ function updateAIs(dt) {
       if (Math.abs(dd) <= 40) ai.dist = (ai.dist || 0) + dd;
     }
     ai.prevTrIdx = idx;
-    // 前方巡航点(弧长 lookahead + 车道横移)
-    const look = 7 + Math.abs(ai.speed) * 0.25;
-    const sHere = t.cum[idx];
-    let li = idx;
-    while (li < n - 1 && t.cum[li] - sHere < look) li++;
-    if (li >= n - 1) li = 0;
-    const th = t.h[li] || 0;
-    const trx = -Math.cos(th), trz = Math.sin(th);
-    const dx = t.x[li] + trx * ai.lane - ai.x, dz = t.z[li] + trz * ai.lane - ai.z;
-    const desired = Math.atan2(dx, dz);
-    let diff = (desired - ai.heading) % (Math.PI * 2);
-    if (diff > Math.PI) diff -= Math.PI * 2;
-    if (diff < -Math.PI) diff += Math.PI * 2;
-    // 避障: 前方探测点撞实体则侧向绕行
-    let avoid = 0;
+    // 转向 = 如实复放记录车头角 h[](玩家怎么转 AI 就怎么转, 无任何自研转向):
+    // 采样间隔 0.1s, 用快速追踪平滑掉采样台阶, 视觉与玩家录像完全一致。
+    // 漂移姿态(水平方向车头与速度的夹角 = 侧滑)由玩家同款抓地模型自然呈现:
+    // 模型朝向 = 复放车头, 位移沿 velDir(抓地跟随), 两者夹角即录像里的漂移角。
     {
-      const fx = Math.sin(ai.heading), fz = Math.cos(ai.heading);
-      const la = 4 + Math.abs(ai.speed) * 0.4;
-      const ax = ai.x + fx * la, az = ai.z + fz * la;
-      for (const c of aiAvoidList) {
-        const ox = ax - c.x, oz = az - c.z, rr = c.r + 1.4;
-        if (ox * ox + oz * oz < rr * rr) { avoid = (dx * fz - dz * fx) > 0 ? -0.9 : 0.9; break; }
-      }
+      const hPrev = ai.prevH === undefined ? (t.h[idx] || 0) : ai.prevH;
+      let hd = ((t.h[idx] || 0) - hPrev) % (Math.PI * 2);
+      if (hd > Math.PI) hd -= Math.PI * 2;
+      if (hd < -Math.PI) hd += Math.PI * 2;
+      ai.prevH = t.h[idx] || 0;
+      const steerAnim = dt > 0 ? Math.max(-1, Math.min(1, (hd / dt) / 2.5)) : 0;   // 仅驱动方向盘动画
+      ai.steer += (steerAnim - ai.steer) * Math.min(1, 8 * dt);
+      ai.heading = angleLerp(ai.heading, t.h[idx] || ai.heading, 1 - Math.exp(-20 * dt));
     }
-    const steerTgt = Math.max(-1, Math.min(1, diff * 2.0 + avoid));
-    ai.steer += (steerTgt - ai.steer) * Math.min(1, 8 * dt);
-    const spd = Math.abs(ai.speed);
-    // 转头速率上限 2.5 rad/s: 足够复刻玩家漂移过弯的角速度(急弯 ~1.2+)
-    ai.heading += ai.steer * 2.5 * Math.min(1, spd / 8) * dt;
     // 跟车刹车(前车锥内保车距, 防持续追尾抖动)
     let vCap = Infinity;
     for (const b of aiTraffic) {
@@ -1521,33 +1529,22 @@ function updateAIs(dt) {
     // 漂移样本只用于轮胎印与录制(轨迹/漂移/配置全部如实学习, 不做任何削弱)
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
-    // ---- 资源规则与玩家完全相同: AI 有自己的真实集气引擎 ----
-    // 录像只提供"何时漂移/何时喷气"的操作参考; 集气量由 AI 自身侧滑速度按玩家
-    // 同一公式实时积累(官方 accumulateDriftGauge: vl²·dt·k, 前0.2s×3/0.5s×1.5/之后÷2t),
-    // 漂移结束 commit。不复放记录 g 曲线(曲线按轨迹点采样, AI 被撞/绕行后错位,
-    // 会出现"没漂移凭空满气/大喷"的夸大)。满槽才授 N2O, 大喷必须耗槽 —— 无凭空资源。
-    if (driftSamp && ai.speed > 0) {
-      if (!ai.gWas) ai.gElapsed = 0;                     // 新一段漂移: 权重窗口重开
-      ai.gElapsed = (ai.gElapsed || 0) + dt;
-      const vl = Math.abs(ai.speed * Math.sin(ai.heading - ai.velDir));   // 侧向速度(同玩家 vl)
-      const sg = vl * vl * dt * 3.7;
-      const w = ai.gElapsed < 0.2 ? 3 : ai.gElapsed < 0.5 ? 1.5 : 1 / (2 * ai.gElapsed);
-      ai.gPend = (ai.gPend || 0) + sg * w;
-      if (ai.gauge + ai.gPend >= OFFICIAL.driftMaxGauge) {   // 满槽即刻获得 N2O(同玩家)
-        ai.gauge = 0; ai.gPend = 0;
+    // ---- 资源 = 录像原样复放, 集气条逐帧与玩家录像一致 ----
+    // 集气值直接取记录 g 曲线原值(玩家当时集到多少 AI 就显示/使用多少);
+    // 槽位授予只认 g 曲线上"满->低"的真实落账沿(前值 >= 75% cap 且骤降 >= 50% cap
+    // = 玩家当时集满获得一个 N2O), 毛刺/采样抖动的小波动绝不误授 —— 永不凭空给气。
+    if (t.g && t.g[idx] !== undefined) {
+      const cur = Math.max(0, t.g[idx] || 0);
+      const prev = ai.prevG === undefined ? cur : ai.prevG;
+      if (ai.prevG !== undefined && idx !== ai.prevGIdx &&
+          prev >= OFFICIAL.driftMaxGauge * 0.75 &&
+          cur <= prev - OFFICIAL.driftMaxGauge * 0.5) {
         const slot = ai.slots.indexOf(-1);
-        if (slot >= 0) ai.slots[slot] = 6;
+        if (slot >= 0) ai.slots[slot] = 6;      // 记录中的满槽落账 -> AI 同步获得 N2O
       }
-    } else if (ai.gPend) {
-      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + ai.gPend);   // 漂移结束落账
-      ai.gPend = 0;
-      if (ai.gauge >= OFFICIAL.driftMaxGauge) {
-        ai.gauge = 0;
-        const slot = ai.slots.indexOf(-1);
-        if (slot >= 0) ai.slots[slot] = 6;
-      }
+      ai.prevG = cur; ai.prevGIdx = idx;
+      ai.gauge = cur;
     }
-    ai.gWas = driftSamp && ai.speed > 0;
     // 喷气: 仅当记录样本为喷气(b)且槽里有 N2O 才消耗一个大喷(无槽不喷)
     if (ai.stateMs > 0) {
       ai.stateMs -= dt * 1000;
@@ -1610,17 +1607,9 @@ function updateAIs(dt) {
       ai.y += (gy - ai.y) * Math.min(1, 12 * dt);
     }
     ai.root.position.set(ai.x, ai.y, ai.z);
-    {
-      // 车身侧倾: 与玩家同一公式(横摆角速度×0.18 + 漂移方向×0.10, 限±0.3),
-      // 由 AI 自身转向/滑角实时计算 —— 不再复放记录 r 值(观战漂移必须看得到倾斜)
-      const yawRate = dt > 0 ? (ai.heading - (ai.prevRollH ?? ai.heading)) / dt : 0;
-      ai.prevRollH = ai.heading;
-      ai.yawSm = (ai.yawSm || 0) + (yawRate - (ai.yawSm || 0)) * Math.min(1, 10 * dt);
-      const slipDir = Math.sign(ai.heading - ai.velDir) || 0;
-      ai.roll = Math.max(-0.3, Math.min(0.3, ai.yawSm * 0.18 + (driftSamp ? slipDir * 0.10 : 0)));
-      const qRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), ai.roll);
-      ai.root.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), ai.heading).multiply(qRoll);
-    }
+    // 模型朝向 = 复放车头(纯水平旋转, 不做任何侧倾):
+    // 漂移观感来自"车头角 vs 速度方向"的水平夹角(侧滑), 与玩家漂移完全同源
+    ai.root.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), ai.heading);
     ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
     ai.mixer.update(dt);
     // 喷火: 大喷(槽位)与小喷(起步/连喷)状态均可见 —— 与玩家同规则
