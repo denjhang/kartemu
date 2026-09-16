@@ -853,6 +853,15 @@ try {
         t.s.push(dh > 0.05 ? 'a' : (dv > 2.5 ? 'b' : '-'));   // 漂移过弯 / 疑似喷气
       }
       t.g = t.g || [];
+      // 旧格式合成倾斜角: roll ≈ atan(横摆角速度×速度/g), 漂移侧倾由此估算
+      t.r = [];
+      for (let i = 0; i < t.x.length; i++) {
+        const h0 = t.h[Math.max(0, i - 1)], h1 = t.h[Math.min(t.h.length - 1, i + 1)];
+        let dh = h1 - h0;
+        dh = ((dh % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI;
+        const yaw = dh / 0.2, vv = Math.abs(t.v[i] || 0);
+        t.r.push(Math.max(-0.3, Math.min(0.3, yaw * vv / 9.8 * 0.25)));
+      }
     }
   }
   const al = JSON.parse(localStorage.getItem('kartemu_ailaps_v1'));
@@ -889,15 +898,17 @@ function resetLapProgress() {
   race.launchReady = true;   // 起步小喷就绪(R/回起点后首次踩油门触发)
   race.started = false;      // 比赛重置: AI 网格待命, 玩家前进才出发
   race.startedAtMs = 0;
+  race.dist = 0;             // 累计里程(排名)归零
   // AI 一起回到发车位(R/传送/加AI 全部走此路径 => 全员复位重新开始比赛)
   for (const ai of aiList) {
+    aiStopSounds(ai);   // 复位即停所有循环音效(漂移/小喷声残留根因)
     ai.speed = 0; ai.steer = 0;
     ai.heading = ai.velDir = SPAWN.heading;
     ai.x = ai.homeX; ai.z = ai.homeZ;
     ai.hintFr = routeNearest(ai.x, ai.z, -1);
     ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
     // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
@@ -956,6 +967,12 @@ function updateLapCross(frIdx, speed) {
     }
   }
   race.prevFr = frIdx;
+  // 累计里程(排名): 正向加/反向减(跳变闸已在上方拦截), 冲线即刻参与排名
+  {
+    const fwd2 = (frIdx - race.prevFr + N) % N;
+    const back2 = (race.prevFr - frIdx + N) % N;
+    if (!(fwd2 > 60 && back2 > 60)) race.dist += fwd2 <= N / 2 ? fwd2 : -back2;
+  }
 }
 function onLapCross() {
   const now = performance.now();
@@ -1005,6 +1022,7 @@ function recordTraceSample(dt) {
   t.s.push(D.phase !== 'none' ? D.phase[0]
     : (drive.state === 3 ? 'B' : drive.state === 2 ? 'b' : '-'));
   t.g.push(Math.round(drive.gauge + D.pending));
+  t.r = t.r || []; t.r.push(+(drive.roll || 0).toFixed(3));   // 车身倾斜角
 }
 
 // =====================================================================
@@ -1248,12 +1266,12 @@ function updateRankUI() {
   const N = FR.length;
   // 喷气状态公示(官方排名牌语义: 防作弊/公开透明): 大喷=消耗N2O槽, 小喷=起步/连喷
   const pState = drive.state === 3 ? '大喷' : drive.state === 2 ? '小喷' : '';
-  const list = [{ name: '你', col: '#ffd200', prog: race.lap + race.prevFr / N, st: pState, ai: null }];
+  // 排名按累计里程(圈数+圈内比例, 反向扣减) —— 冲线即刻参与, 反超一圈即时反超
+  const list = [{ name: '你', col: '#ffd200', prog: race.dist / N, st: pState, ai: null }];
   for (const ai of aiList) {
     const st = ai.state === 3 ? '大喷' : ai.boostT > 0 ? '小喷' : '';
     list.push({ name: 'AI' + DYE[ai.dyeId].name, col: `rgb(${DYE[ai.dyeId].base})`,
-                prog: ai.lap + (ai.rec.trace.x.length ? ai.hintTr / ai.rec.trace.x.length : 0),
-                st, ai });
+                prog: (ai.dist || 0) / ai.rec.trace.x.length, st, ai });
   }
   list.sort((a, b) => b.prog - a.prog);
   const myRank = list.findIndex(e => !e.ai) + 1;
@@ -1295,7 +1313,7 @@ function aiFinishLap(ai, lapMs) {
       cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
     const total = cum[cum.length - 1];
     if (total < window.__FR.length * 10 * 0.8) { updateAiHud(); return; }
-    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], cum, total } };
+    ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], r: t.r || [], cum, total } };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
     ai.hintTr = 0; ai.prevTrIdx = 0;       // 换参考轨迹后重定位
   }
@@ -1394,7 +1412,15 @@ function updateAIs(dt) {
           }
           if (ai === leader && slow !== ai) {
             aiBanned.add(slow.rec);               // 惩罚该跑法: 不再被学习
-            if (spectate === slow) spectate = null;
+            if (spectate === slow) {
+              // 守卫: 观战对象被淘汰 -> 自动切到淘汰后的最后一名(无 AI 则回玩家)
+              const rest = aiList.filter(a => a !== slow);
+              spectate = rest.length
+                ? rest.reduce((m, a) =>
+                    (a.lap + a.hintTr / Math.max(1, a.rec.trace.x.length)) <
+                    (m.lap + m.hintTr / Math.max(1, m.rec.trace.x.length)) ? a : m, rest[0])
+                : null;
+            }
             aiStopSounds(slow);
             scene.remove(slow.root);
             for (const s of slow.skids) { scene.remove(s.mesh); s.geo.dispose(); }
@@ -1409,6 +1435,11 @@ function updateAIs(dt) {
       ai.buf = null; ai.recAcc = 0;
     }
     ai.prevTrIdx = idx;
+    {
+      let dd = (idx - ai.prevTrIdx + n) % n;
+      if (dd > n / 2) dd -= n;
+      if (Math.abs(dd) <= 40) ai.dist = (ai.dist || 0) + dd;
+    }
     // 前方巡航点(弧长 lookahead + 车道横移)
     const look = 7 + Math.abs(ai.speed) * 0.25;
     const sHere = t.cum[idx];
@@ -1546,7 +1577,11 @@ function updateAIs(dt) {
       ai.y += (gy - ai.y) * Math.min(1, 12 * dt);
     }
     ai.root.position.set(ai.x, ai.y, ai.z);
-    ai.root.rotation.y = ai.heading;
+    {
+      const rr = t.r && t.r.length ? (t.r[idx] || 0) : 0;
+      const qRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), rr);
+      ai.root.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), ai.heading).multiply(qRoll);
+    }
     ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
     ai.mixer.update(dt);
     // 喷火: 大喷(槽位)与小喷(起步/连喷)状态均可见 —— 与玩家同规则
@@ -1572,6 +1607,8 @@ function updateAIs(dt) {
       if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [], s: [] };
       ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
+      ai.buf.r = ai.buf.r || [];
+      ai.buf.r.push(+((t.r && t.r.length ? (t.r[idx] || 0) : ai.steer * 0.12)).toFixed(3));
       ai.buf.s.push(ai.state === 3 ? 'B' : (ai.state === 2 || ai.boostT > 0) ? 'b'
         : driftSamp ? 'a' : '-');
     }
@@ -1984,20 +2021,26 @@ const boostGaugeFill = document.querySelector('#boostGauge .fill');
 const boostGaugeMarker = document.querySelector('#boostGauge .marker');
 let tachoKey = '';
 function updateTacho() {
+  // 观战时仪表数据源 = 被观战 AI(道具槽/集气/车速全部按 AI 显示)
+  const S = (typeof spectate !== 'undefined' && spectate && aiList.includes(spectate)) ? spectate : null;
+  const slots = S ? S.slots : drive.slots;
+  const gaugeV = S ? S.gauge : drive.gauge;
+  const speedV = S ? S.speed : drive.speed;
+  const boostV = S ? (S.state !== 0) : drive.boost;
   // 槽位: DOM 顺序 [reserve, current], drive.slots[0]=当前槽(右侧大格, 官方 fT idx0='current')
   slotEls.forEach(el => {
     const cur = el.classList.contains('current');
-    el.classList.toggle('full', drive.slots[cur ? 0 : 1] === 6);
+    el.classList.toggle('full', slots[cur ? 0 : 1] === 6);
   });
-  itemSlotEl.classList.toggle('has', (drive.item | 0) > 0);
-  tachoBoost.className = 'boost ' + (drive.boost ? 'on' : 'off');
+  itemSlotEl.classList.toggle('has', ((S ? S.item : drive.item) | 0) > 0);
+  tachoBoost.className = 'boost ' + (boostV ? 'on' : 'off');
   // 官方集气槽(boostGauge.bml): ratio = min(cap, committed+pending)/cap(L24668)
   // gauge 填充 146px, marker 游标在填充前沿, 满槽显示 n2o_solo_full 高亮层
-  const ratio = Math.min(1, (drive.gauge + drive.drift.pending) / OFFICIAL.driftMaxGauge);   // L24668
+  const ratio = Math.min(1, (gaugeV + (S ? 0 : drive.drift.pending)) / OFFICIAL.driftMaxGauge);   // L24668
   boostGaugeFill.style.width = (ratio * 146).toFixed(1) + 'px';
   boostGaugeMarker.style.left = (44 + ratio * 146 - 4).toFixed(1) + 'px';
   boostGaugeEl.classList.toggle('full', ratio >= 1);
-  const kmh = Math.trunc(Math.abs(drive.speed) * 3.6);
+  const kmh = Math.trunc(Math.abs(speedV) * 3.6);
   const key = kmh + (drive.boost ? 'b' : '');
   if (key === tachoKey) return;
   tachoKey = key;
@@ -2014,7 +2057,7 @@ function updateTacho() {
   }
   // 集气指针(官方 Graduation boostHand: minDegree=50 maxDegree=360, 表量程 0~350)
   // 显示值 = committedGauge + pendingGauge(deob L24668: min(cap, committed+pending)/cap)
-  const gdeg = 50 + Math.min(1, drive.gauge + drive.drift.pending) * 310;
+  const gdeg = 50 + Math.min(1, gaugeV + (S ? 0 : drive.drift.pending)) * 310;
   gaugeNeedle.style.transform = 'rotate(' + gdeg + 'deg)';
 }
 
@@ -2471,13 +2514,17 @@ renderer.setAnimationLoop(() => { try {
       drive.yawRate *= Math.exp(-12 * dt);
   }
   // 车移动(数据空间 z-up -> 用一个地面 Group 载具: kart 已在 zup_root 下, 直接动 kartRoot)
+  // 车身倾斜角(侧倾): 横摆角速度主项 + 漂移方向附加 —— 同时用于模型姿态与轨迹记录
+  drive.roll = Math.max(-0.3, Math.min(0.3,
+    (drive.yawRate || 0) * 0.18 + (drifting ? drive.drift.dir * 0.10 : 0)));
   if (kartRoot && Math.abs(drive.speed) > 0.02) {
     {
-      // 移动沿速度方向(漂移时与车头分离 = 侧滑), 车体朝向 = heading
+      // 移动沿速度方向(漂移时与车头分离 = 侧滑), 车体朝向 = heading + 侧倾 roll
       kartRoot.position.x += Math.sin(drive.velDir) * drive.speed * dt;
       kartRoot.position.z += Math.cos(drive.velDir) * drive.speed * dt;
     }
-    kartRoot.rotation.y = drive.heading;
+    const qRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), drive.roll);
+    kartRoot.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), drive.heading).multiply(qRoll);
   }
   // 碰撞检测(障碍柱, 距离 <1.1)
   if (kartRoot) for (const ob of obstacles) {
