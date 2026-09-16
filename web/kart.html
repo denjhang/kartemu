@@ -917,7 +917,10 @@ function resetLapProgress() {
     ai.hintFr = routeNearest(ai.x, ai.z, -1);
     ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
     // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0; ai.prevG = undefined;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
+    ai.gauge = 0; ai.gPend = 0; ai.gElapsed = 0; ai.gWas = false;
+    ai.slots = [-1, -1]; ai.state = 0; ai.stateMs = 0; ai.boostT = 0;
+    ai.yawSm = 0; ai.roll = 0; ai.prevRollH = undefined;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
@@ -1445,12 +1448,14 @@ function updateAIs(dt) {
       ai.lapT0 = performance.now();
       ai.buf = null; ai.recAcc = 0;
     }
-    ai.prevTrIdx = idx;
+    // 累计里程(排名): 差值必须用更新前的 prevTrIdx 计算(先赋值则恒为 0
+    // => AI 里程永不增长 => 玩家永远第 1, 与玩家侧 prevFr 同型 bug)
     {
       let dd = (idx - ai.prevTrIdx + n) % n;
       if (dd > n / 2) dd -= n;
       if (Math.abs(dd) <= 40) ai.dist = (ai.dist || 0) + dd;
     }
+    ai.prevTrIdx = idx;
     // 前方巡航点(弧长 lookahead + 车道横移)
     const look = 7 + Math.abs(ai.speed) * 0.25;
     const sHere = t.cum[idx];
@@ -1516,26 +1521,33 @@ function updateAIs(dt) {
     // 漂移样本只用于轮胎印与录制(轨迹/漂移/配置全部如实学习, 不做任何削弱)
     const driftSamp = t.s ? (t.s[idx] === 'a' || t.s[idx] === 't' || t.s[idx] === 'd') : false;
     const grip = 9;
-    // ---- 资源规则与玩家完全相同 ----
-    // 集气: 如实复放记录的集气曲线 g(玩家集到多少 AI 就多少, 含直线快拉),
-    // 记录中集气骤降(满->低) = 玩家当时获得了一个 N2O 槽, AI 同步获得;
-    // 无 g 的极老数据才退回按漂移样本积累
-    if (t.g && t.g.length) {
-      const cur = Math.max(0, t.g[idx] || 0);
-      if (ai.prevG !== undefined && ai.prevG - cur > 2000) {
+    // ---- 资源规则与玩家完全相同: AI 有自己的真实集气引擎 ----
+    // 录像只提供"何时漂移/何时喷气"的操作参考; 集气量由 AI 自身侧滑速度按玩家
+    // 同一公式实时积累(官方 accumulateDriftGauge: vl²·dt·k, 前0.2s×3/0.5s×1.5/之后÷2t),
+    // 漂移结束 commit。不复放记录 g 曲线(曲线按轨迹点采样, AI 被撞/绕行后错位,
+    // 会出现"没漂移凭空满气/大喷"的夸大)。满槽才授 N2O, 大喷必须耗槽 —— 无凭空资源。
+    if (driftSamp && ai.speed > 0) {
+      if (!ai.gWas) ai.gElapsed = 0;                     // 新一段漂移: 权重窗口重开
+      ai.gElapsed = (ai.gElapsed || 0) + dt;
+      const vl = Math.abs(ai.speed * Math.sin(ai.heading - ai.velDir));   // 侧向速度(同玩家 vl)
+      const sg = vl * vl * dt * 3.7;
+      const w = ai.gElapsed < 0.2 ? 3 : ai.gElapsed < 0.5 ? 1.5 : 1 / (2 * ai.gElapsed);
+      ai.gPend = (ai.gPend || 0) + sg * w;
+      if (ai.gauge + ai.gPend >= OFFICIAL.driftMaxGauge) {   // 满槽即刻获得 N2O(同玩家)
+        ai.gauge = 0; ai.gPend = 0;
         const slot = ai.slots.indexOf(-1);
         if (slot >= 0) ai.slots[slot] = 6;
       }
-      ai.prevG = cur;
-      ai.gauge = cur;
-    } else if (driftSamp && ai.speed > 0) {
-      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + 1000 * dt);
+    } else if (ai.gPend) {
+      ai.gauge = Math.min(OFFICIAL.driftMaxGauge, ai.gauge + ai.gPend);   // 漂移结束落账
+      ai.gPend = 0;
       if (ai.gauge >= OFFICIAL.driftMaxGauge) {
         ai.gauge = 0;
         const slot = ai.slots.indexOf(-1);
-        if (slot >= 0) ai.slots[slot] = 6;      // 满槽 -> 获得 N2O
+        if (slot >= 0) ai.slots[slot] = 6;
       }
     }
+    ai.gWas = driftSamp && ai.speed > 0;
     // 喷气: 仅当记录样本为喷气(b)且槽里有 N2O 才消耗一个大喷(无槽不喷)
     if (ai.stateMs > 0) {
       ai.stateMs -= dt * 1000;
@@ -1599,8 +1611,14 @@ function updateAIs(dt) {
     }
     ai.root.position.set(ai.x, ai.y, ai.z);
     {
-      const rr = t.r && t.r.length ? (t.r[idx] || 0) : 0;
-      const qRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), rr);
+      // 车身侧倾: 与玩家同一公式(横摆角速度×0.18 + 漂移方向×0.10, 限±0.3),
+      // 由 AI 自身转向/滑角实时计算 —— 不再复放记录 r 值(观战漂移必须看得到倾斜)
+      const yawRate = dt > 0 ? (ai.heading - (ai.prevRollH ?? ai.heading)) / dt : 0;
+      ai.prevRollH = ai.heading;
+      ai.yawSm = (ai.yawSm || 0) + (yawRate - (ai.yawSm || 0)) * Math.min(1, 10 * dt);
+      const slipDir = Math.sign(ai.heading - ai.velDir) || 0;
+      ai.roll = Math.max(-0.3, Math.min(0.3, ai.yawSm * 0.18 + (driftSamp ? slipDir * 0.10 : 0)));
+      const qRoll = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), ai.roll);
       ai.root.quaternion.setFromAxisAngle(new THREE.Vector3(0, 1, 0), ai.heading).multiply(qRoll);
     }
     ai.setAnim(ai.steer > 0.3 ? 'f41' : ai.steer < -0.3 ? 'f42' : 'f40', true);
@@ -1629,7 +1647,7 @@ function updateAIs(dt) {
       ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
       ai.buf.r = ai.buf.r || [];
-      ai.buf.r.push(+((t.r && t.r.length ? (t.r[idx] || 0) : ai.steer * 0.12)).toFixed(3));
+      ai.buf.r.push(+(ai.roll || 0).toFixed(3));   // 自录制: 记 AI 自身实时侧倾
       ai.buf.s.push(ai.state === 3 ? 'B' : (ai.state === 2 || ai.boostT > 0) ? 'b'
         : driftSamp ? 'a' : '-');
     }
@@ -2057,7 +2075,7 @@ function updateTacho() {
   tachoBoost.className = 'boost ' + (boostV ? 'on' : 'off');
   // 官方集气槽(boostGauge.bml): ratio = min(cap, committed+pending)/cap(L24668)
   // gauge 填充 146px, marker 游标在填充前沿, 满槽显示 n2o_solo_full 高亮层
-  const ratio = Math.min(1, (gaugeV + (S ? 0 : drive.drift.pending)) / OFFICIAL.driftMaxGauge);   // L24668
+  const ratio = Math.min(1, (gaugeV + (S ? (S.gPend || 0) : drive.drift.pending)) / OFFICIAL.driftMaxGauge);   // L24668
   boostGaugeFill.style.width = (ratio * 146).toFixed(1) + 'px';
   boostGaugeMarker.style.left = (44 + ratio * 146 - 4).toFixed(1) + 'px';
   boostGaugeEl.classList.toggle('full', ratio >= 1);
@@ -2078,7 +2096,7 @@ function updateTacho() {
   }
   // 集气指针(官方 Graduation boostHand: minDegree=50 maxDegree=360, 表量程 0~350)
   // 显示值 = committedGauge + pendingGauge(deob L24668: min(cap, committed+pending)/cap)
-  const gdeg = 50 + Math.min(1, gaugeV + (S ? 0 : drive.drift.pending)) * 310;
+  const gdeg = 50 + Math.min(1, gaugeV + (S ? (S.gPend || 0) : drive.drift.pending)) * 310;
   gaugeNeedle.style.transform = 'rotate(' + gdeg + 'deg)';
 }
 
