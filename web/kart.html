@@ -917,7 +917,7 @@ function resetLapProgress() {
     ai.hintFr = routeNearest(ai.x, ai.z, -1);
     ai.y = routeGroundY(ai.x, ai.z, ai.hintFr);   // 必须重算地面高程:
     // 旧值是 AI 上一次所在路段的高程, 与发车位高程不同时会埋入地下/悬空(视觉消失)
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0; ai.cursor = 0;
     ai.gauge = 0; ai.prevG = undefined; ai.prevGIdx = -1; ai.prevH = undefined;
     ai.slots = [-1, -1]; ai.state = 0; ai.stateMs = 0; ai.boostT = 0;
     ai.steer = 0; ai.dodge = 0; ai.dodgeT = 0; ai.rev = 0;
@@ -1137,6 +1137,15 @@ function validateTrace(t) {
   if (!t.h.every(h => typeof h === 'number' && isFinite(h))) return false;
   if (!t.v.every(v => v >= -10 && v <= 80)) return false;    // 速度物理合理域
   if (t.g && !t.g.every(g => g >= 0 && g <= OFFICIAL.driftMaxGauge + 1)) return false;
+  // 播放可行性(逐步预演): 相邻样本(0.1s)位移必须与记录速度自洽 ——
+  // 位移远超速度可行的样本 = 录制毛刺, 回放时 AI 会被要求瞬移过弯 => 拒绝
+  let moveOk = 0;
+  for (let i = 1; i < n; i++) {
+    const d = Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]);
+    const vv = Math.max(t.v[i] || 0, 1);
+    if (d <= vv * 0.1 * 2.5 + 4) moveOk++;
+  }
+  if (moveOk < n * 0.95) return false;
   return true;
 }
 window.__aiList = aiList; // 调试句柄
@@ -1352,12 +1361,13 @@ function aiFinishLap(ai, lapMs) {
     if (!validateTrace(nt)) { updateAiHud(); return; }   // 自检不合格: 不晋级为参考
     ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
-    ai.hintTr = 0; ai.prevTrIdx = 0; ai.prevG = undefined; ai.prevGIdx = -1;   // 换参考轨迹后重定位
+    ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
+    ai.prevG = undefined; ai.prevGIdx = -1;   // 换参考轨迹后重定位
   }
   // 玩家跑出更快圈(非黑名单且自检合格) => 改学玩家
   const learn = race.records.find(r => !aiBanned.has(r) && validateTrace(r.trace));
   if (learn && learn.ms < ai.rec.ms) {
-    ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0;
+    ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
     ai.prevG = undefined; ai.prevGIdx = -1;   // 换录像后重置资源复放状态
   }
   updateAiHud();
@@ -1434,7 +1444,15 @@ function updateAIs(dt) {
     const t = ai.rec && ai.rec.trace ? ai.rec.trace : null;
     if (!t || !t.x.length) { continue; }     // 无合格参考轨迹(自检未过): 本帧跳过
     const n = t.x.length;
-    const idx = aiNearestTrace(ai);
+    // 回放游标: 按自身实际速度沿记录样本推进(0.1s/样本)。位置/资源/漂移全部
+    // 与记录逐样本对齐 —— 不再依赖"最近点搜索"(被撞/弯道折叠时会跳变错乱,
+    // 是此前同一弯道集体卡死的根因之一)。
+    ai.iq = ai.iq || { look: 1, aggr: 1, lane: 0, revDir: 1 };   // 旧对象兜底
+    if (ai.cursor === undefined) ai.cursor = 0;
+    const vRef = Math.max(3, t.v[Math.floor(ai.cursor) % n] || 0);
+    if (!(ai.rev > 0))   // 倒车脱困期间游标暂停, 不倒退录像
+      ai.cursor = (ai.cursor + (dt / 0.1) * Math.max(0, Math.min(1.6, ai.speed / vRef))) % n;
+    const idx = Math.floor(ai.cursor) % n;
     ai.hintTr = idx;
     // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
     // 完成圈双门槛: lapT0 已开表 + 自录制足够长(>=300 样本 ≈ 30s 行驶)。
@@ -1484,31 +1502,30 @@ function updateAIs(dt) {
       if (Math.abs(dd) <= 40) ai.dist = (ai.dist || 0) + dd;
     }
     ai.prevTrIdx = idx;
-    // 车头 = 录像复放为基准 + 各自独立的自主纠偏(录像只是行动指南, 不是枷锁):
-    // 贴着录像线时纠偏权重≈0 —— 完全按录像跑, 转弯/漂移观感与玩家一致;
-    // 被撞离线/绕开前车后, 按各自 iq(前瞻/车道/激进度)自主微调车头回到线内,
-    // 8 个 AI 各有一套参数 => 走线各不相同, 绝不会全部卡死在同一个弯道。
-    ai.iq = ai.iq || { look: 1, aggr: 1, lane: 0, revDir: 1 };   // 旧对象兜底
+    // 车头 = 录像复放为基准; 偏线 >2m 时向回放目标点方向轻带(自主回线,
+    // 权重随偏离渐强)。录像线本身已被玩家验证可行 —— 沿线行驶 + 偏线回拉,
+    // 从构造上保证 AI 能过任何一个玩家能过的弯。
     {
-      const look = (6 + Math.abs(ai.speed) * 0.25) * ai.iq.look;
-      const sHere = t.cum[idx];
-      let li = idx;
-      while (li < n - 1 && t.cum[li] - sHere < look) li++;
-      if (li >= n - 1) li = 0;
-      const th = t.h[li] || 0;
-      const trx = -Math.cos(th), trz = Math.sin(th);
-      const lane = ai.iq.lane + (ai.dodge || 0);
-      const dx = t.x[li] + trx * lane - ai.x, dz = t.z[li] + trz * lane - ai.z;
-      const desired = Math.atan2(dx, dz);
-      let diff = (desired - (t.h[idx] || 0)) % (Math.PI * 2);
-      if (diff > Math.PI) diff -= Math.PI * 2;
-      if (diff < -Math.PI) diff += Math.PI * 2;
+      const hRec = t.h[idx] || ai.heading;
       const dev = Math.hypot(t.x[idx] - ai.x, t.z[idx] - ai.z);
-      const w = Math.min(1, dev / 2.5) * ai.iq.aggr;      // 偏线越远纠偏越强, 线上为 0
-      const corr = Math.max(-2.2, Math.min(2.2, diff * w * 2.5));
-      ai.heading = angleLerp(ai.heading, t.h[idx] || ai.heading, 1 - Math.exp(-20 * dt));
-      ai.heading += corr * dt;
-      ai.steer += (Math.max(-1, Math.min(1, corr / 2.2)) - ai.steer) * Math.min(1, 8 * dt);   // 方向盘动画 = 微调量
+      let hTgt = hRec;
+      if (dev > 2 && !(ai.rev > 0)) {
+        const th = t.h[idx] || 0;
+        const trx = -Math.cos(th), trz = Math.sin(th);
+        const lane = ai.iq.lane + (ai.dodge || 0);
+        const gx = t.x[idx] + trx * lane - ai.x, gz = t.z[idx] + trz * lane - ai.z;
+        if (gx * gx + gz * gz > 0.01) {
+          let dh = (Math.atan2(gx, gz) - hRec) % (Math.PI * 2);
+          if (dh > Math.PI) dh -= Math.PI * 2;
+          if (dh < -Math.PI) dh += Math.PI * 2;
+          hTgt = hRec + Math.max(-0.9, Math.min(0.9, dh)) * Math.min(1, (dev - 2) / 4);
+        }
+      }
+      ai.heading = angleLerp(ai.heading, hTgt, 1 - Math.exp(-10 * dt));
+      let sd = (hTgt - ai.heading) % (Math.PI * 2);
+      if (sd > Math.PI) sd -= Math.PI * 2;
+      if (sd < -Math.PI) sd += Math.PI * 2;
+      ai.steer += (Math.max(-1, Math.min(1, sd * 2)) - ai.steer) * Math.min(1, 8 * dt);   // 方向盘动画 = 微调量
     }
     // 跟车刹车(前车锥内保车距, 防持续追尾抖动)
     let vCap = Infinity;
@@ -1557,9 +1574,14 @@ function updateAIs(dt) {
     if (rev) {
       vTgt = -6;                                   // 倒车脱困
       ai.rev -= dt;
-      ai.heading += ai.iq.revDir * 1.1 * dt;       // 倒车同步甩头, 车头转向因人而异
+      // 倒车脱困方向: 车头背向赛道中心线最近点 => 倒车即倒回赛道中央;
+      // 弯道处按弧度内外侧再带一点转向(由各自 iq.revDir 决定左倒/右倒)
+      const rd0 = routeDist(ai.x, ai.z, ai.hintFr, ai.y);
+      const away = Math.atan2(ai.x - FR[rd0.i].p[0], ai.z - FR[rd0.i].p[2]);
+      ai.heading = angleLerp(ai.heading, away, 1 - Math.exp(-3 * dt));
+      ai.heading += ai.iq.revDir * 0.7 * dt;
       ai.steer += (ai.iq.revDir - ai.steer) * Math.min(1, 4 * dt);
-      if (ai.rev <= 0) { ai.dodge = ai.iq.revDir * 1.8; ai.dodgeT = 2.5; }   // 出坑后侧面绕行
+      if (ai.rev <= 0) { ai.dodge = ai.iq.revDir * 1.5; ai.dodgeT = 2.5; }   // 出坑后侧面绕行
     }
     if (ai.dodgeT > 0) {
       ai.dodgeT -= dt;
@@ -1625,8 +1647,18 @@ function updateAIs(dt) {
       if (mini) mini.g.gain.setTargetAtTime(ai.state === 2 || ai.boostT > 0 ? vol * 0.7 : 0, SFX.ctx.currentTime, 0.05);
     }
     ai.velDir = angleLerp(ai.velDir, ai.heading, 1 - Math.exp(-grip * dt));
-    ai.x += Math.sin(ai.velDir) * ai.speed * dt;
-    ai.z += Math.cos(ai.velDir) * ai.speed * dt;
+    // 位置 = 沿速度积分 + 向回放目标点(记录线 + 各自车道/绕行偏移)橡皮筋牵引:
+    // 记录线已被玩家跑出来验证可行, 沿线牵引从构造上保证 AI 过得了玩家能过的弯;
+    // 被撞位移后 ~0.3s 平滑滑回线上, 不磨墙不卡死。倒车脱困期间牵引暂停。
+    {
+      const th = t.h[idx] || 0;
+      const trx = -Math.cos(th), trz = Math.sin(th);
+      const lane = ai.iq.lane + (ai.dodge || 0);
+      const tx = t.x[idx] + trx * lane, tz = t.z[idx] + trz * lane;
+      const pull = rev ? 0 : 1 - Math.exp(-4 * dt);
+      ai.x += Math.sin(ai.velDir) * ai.speed * dt + (tx - ai.x) * pull;
+      ai.z += Math.cos(ai.velDir) * ai.speed * dt + (tz - ai.z) * pull;
+    }
     if (driftSamp) dropAiSkid(ai);
     else for (const s of ai.skids) s.last = null;
     // 围栏夹回(不许穿墙)
