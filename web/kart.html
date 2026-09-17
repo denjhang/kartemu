@@ -1089,7 +1089,15 @@ function remapTexture(tex, keys) {
   for (let i = 0; i < px.length; i += 4) {
     for (const k of keys) {
       if ((px[i] - k.f[0]) ** 2 + (px[i + 1] - k.f[1]) ** 2 + (px[i + 2] - k.f[2]) ** 2 < k.t2) {
-        px[i] = k.to[0]; px[i + 1] = k.to[1]; px[i + 2] = k.to[2];
+        // 染色保留明暗(立体感): 阴影/高光像素是键色的深浅变体, 按像素相对键色
+        // 的亮度比例缩放目标色 —— 直接平涂会把原版 shaded 变体抹成一片纯色
+        // (此前其他颜色皮蛋"没有阴影"的根因; 原版蓝皮蛋不染色所以正常)
+        const lum = (px[i] + px[i + 1] + px[i + 2]) / 3;
+        const keyLum = (k.f[0] + k.f[1] + k.f[2]) / 3 || 1;
+        const sf = Math.max(0.25, Math.min(1.6, lum / keyLum));
+        px[i] = Math.min(255, k.to[0] * sf);
+        px[i + 1] = Math.min(255, k.to[1] * sf);
+        px[i + 2] = Math.min(255, k.to[2] * sf);
         break;
       }
     }
