@@ -1375,7 +1375,9 @@ function aiFinishLap(ai, lapMs) {
       cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
     const total = cum[cum.length - 1];
     if (total < window.__FR.length * 10 * 0.8) { updateAiHud(); return; }
-    const nt = { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], r: t.r || [], cum, total };
+    // g(集气曲线)必须随轨迹继承 —— 丢失则 AI 换学自圈后集气条永久卡死、
+    // 而槽位照常消耗 => "气不涨却凭空大喷"(圈数一多必现的根因)
+    const nt = { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], g: t.g || [], r: t.r || [], cum, total };
     for (const oc of ['y', 'w', 'dd', 'sb', 'st', 'th', 'air']) if (t[oc]) nt[oc] = t[oc];
     if (!validateTrace(nt)) { updateAiHud(); return; }   // 自检不合格: 不晋级为参考
     ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
@@ -1661,7 +1663,7 @@ function updateAIs(dt) {
       }
       ai.prevG = cur; ai.prevGIdx = idx;
       ai.gauge = cur;                             // 集气条 = 记录原值(每帧强制)
-    }
+    } else ai.gauge = 0;                          // 记录无 g 曲线: 集气恒 0, 绝不显示冻结残值
     // 喷气: 仅当记录样本为喷气(b)且槽里有 N2O 才消耗一个大喷(无槽不喷)
     if (ai.stateMs > 0) {
       ai.stateMs -= dt * 1000;
