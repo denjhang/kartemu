@@ -920,6 +920,7 @@ function resetLapProgress() {
     ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0; ai.cursor = 0;
     ai.gauge = 0; ai.prevG = undefined; ai.prevGIdx = -1; ai.prevH = undefined;
     ai.slots = [-1, -1]; ai.state = 0; ai.stateMs = 0; ai.boostT = 0;
+    ai.aGrant = 0; ai.aUse = 0;
     ai.steer = 0; ai.dodge = 0; ai.dodgeT = 0; ai.rev = 0;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
@@ -1380,13 +1381,13 @@ function aiFinishLap(ai, lapMs) {
     ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
     ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
-    ai.prevG = undefined; ai.prevGIdx = -1;   // 换参考轨迹后重定位
+    ai.prevG = undefined; ai.prevGIdx = -1; ai.aGrant = 0; ai.aUse = 0;   // 换参考轨迹后重定位+清账
   }
   // 玩家跑出更快圈(非黑名单且自检合格) => 改学玩家
   const learn = race.records.find(r => !aiBanned.has(r) && validateTrace(r.trace));
   if (learn && learn.ms < ai.rec.ms) {
     ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
-    ai.prevG = undefined; ai.prevGIdx = -1;   // 换录像后重置资源复放状态
+    ai.prevG = undefined; ai.prevGIdx = -1; ai.aGrant = 0; ai.aUse = 0;   // 换录像后重置资源复放账目
   }
   updateAiHud();
 }
@@ -1438,6 +1439,18 @@ function dropAiSkid(ai) {
 }
 function updateAIs(dt) {
   if (!aiList.length) return;
+  // 集气槽严格审计: 槽位实物必须 === 账面(授槽数-耗槽数, 限0..2), 集气值必须
+  // 在 [0, 槽容量] 内。任何漂移(误授/漏耗/野值/换录像残留)立即强制纠正。
+  // 账目只在两个显式点位变动: g 曲线落账沿 +1, 大喷消耗 -1 —— 别处无授权。
+  const auditAISlots = ai => {
+    const full = ai.slots.filter(s => s === 6).length;
+    const expect = Math.max(0, Math.min(2, (ai.aGrant || 0) - (ai.aUse || 0)));
+    if (full !== expect) {
+      console.warn('[AI资源审计]', ai.name, '槽位漂移', full, '->', expect, '(强制纠正)');
+      ai.slots = expect === 2 ? [6, 6] : expect === 1 ? [6, -1] : [-1, -1];
+    }
+    if (!(ai.gauge >= 0) || ai.gauge > OFFICIAL.driftMaxGauge) ai.gauge = 0;
+  };
   // 起步瞬间: 全体 AI 与玩家同享起步小喷(0.5s)
   if (race.started && !updateAIs.prevStarted)
     for (const ai of aiList) ai.boostT = 0.5;
@@ -1637,10 +1650,13 @@ function updateAIs(dt) {
           prev >= OFFICIAL.driftMaxGauge * 0.75 &&
           cur <= prev - OFFICIAL.driftMaxGauge * 0.5) {
         const slot = ai.slots.indexOf(-1);
-        if (slot >= 0) ai.slots[slot] = 6;      // 记录中的满槽落账 -> AI 同步获得 N2O
+        if (slot >= 0) {
+          ai.slots[slot] = 6;                     // 记录中的满槽落账 -> AI 同步获得 N2O
+          ai.aGrant = (ai.aGrant || 0) + 1;       // 严格账目: 授槽记一笔
+        }
       }
       ai.prevG = cur; ai.prevGIdx = idx;
-      ai.gauge = cur;
+      ai.gauge = cur;                             // 集气条 = 记录原值(每帧强制)
     }
     // 喷气: 仅当记录样本为喷气(b)且槽里有 N2O 才消耗一个大喷(无槽不喷)
     if (ai.stateMs > 0) {
@@ -1652,16 +1668,20 @@ function updateAIs(dt) {
       const wantBig = sSamp === 'B' || (sSamp === 'b' && t.legacy);
       // legacy 混记 b: 有槽放大喷(大喷必须满气/耗 N2O), 没槽降级小喷
       // 新格式: B=大喷(需槽, 无槽降级小喷), b=纯小喷(不占槽)
-      // 槽位来源 = 记录集气曲线的骤降授予(g 复放), 无槽绝不凭空大喷
+      // 槽位来源 = 记录集气曲线的落账沿授予(g 复放), 无槽绝不凭空大喷
       const canBig = ai.slots[0] === 6;
       if (wantBig && canBig) {
         ai.slots.shift(); ai.slots.push(-1);
+        ai.aUse = (ai.aUse || 0) + 1;             // 严格账目: 耗槽记一笔
         ai.state = 3; ai.stateMs = 3000;
         sfxPlay('booster', { volume: aiVol(ai.x, ai.z) * 0.9 });
       } else if (sSamp === 'b' || sSamp === 'B' || (wantBig && ai.speed > 3)) {
         ai.boostT = Math.max(ai.boostT || 0, 0.35);
       }
     }
+    // 集气槽严格审计(每帧): 账面(授-耗)必须与槽位实物完全一致, 集气必须在
+    // 记录值域内 —— 任何形式的漂移(误授/漏耗/野值)立即强制纠正并告警
+    auditAISlots(ai);
     // 距离衰减音效全套(听音中心 = 玩家或被观战 AI):
     // 引擎(随速) / 漂移循环 / 大喷(booster) / 小喷(boosterDrift)
     if (SFX.ctx) {
