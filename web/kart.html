@@ -1003,7 +1003,8 @@ function onLapCross() {
   }
   race.lap++;                              // 正向冲线即刻开始 lap1 计时
   race.lapStartMs = now;
-  race.trace = { x: [], z: [], h: [], v: [], s: [], g: [] };
+  race.trace = { x: [], z: [], h: [], v: [], s: [], g: [],
+                 y: [], w: [], dd: [], sb: [], st: [], th: [], air: [] };
   race.recAcc = 0;
 }
 function commitLap(lapMs) {
@@ -1012,17 +1013,23 @@ function commitLap(lapMs) {
   for (let i = 1; i < t.x.length; i++)
     cum.push(cum[i - 1] + Math.hypot(t.x[i] - t.x[i - 1], t.z[i] - t.z[i - 1]));
   race.records.push({ ms: Math.round(lapMs), ts: Date.now(),
-    meta: { cfg: { model: drive.model, driftMode: drive.driftMode, driftSens: drive.driftSens,
+    meta: { fmt: 2,                     // v2: 全通道录像(见 recordTraceSample)
+            cfg: { model: drive.model, driftMode: drive.driftMode, driftSens: drive.driftSens,
                    steerSens: drive.steerSens, miniBoost: drive.miniBoost, miniExit: drive.miniExit,
                    shiftDecay: drive.shiftDecay, exitThresh: drive.exitThresh },
             crashes: race.crashN || 0 },
     trace: { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s, g: t.g,
+             y: t.y, w: t.w, dd: t.dd, sb: t.sb, st: t.st, th: t.th, air: t.air, r: t.r || [],
              cum, total: cum[cum.length - 1] } });
   race.crashN = 0;
   saveLaps();
   updateLapUI();
 }
-// 轨迹采样(0.1s): 位置/车头/速度 + 状态通道(漂移阶段首字母/喷气b/-) + 集气值
+// 轨迹采样(0.1s, 录像格式 v2 —— 方方面面的参数都要完整记录):
+//  x/z  位置            h  车头角          v  速度           s  状态(漂移t/a/d·大喷B·小喷b·无-)
+//  g    集气值          y  高度(坡道)      w  滑角(车头-行进) r  车身倾斜角
+//  dd   漂移方向(+1左/-1右)  sb 漂移灵敏度加成  st 转向输入(-1..1)
+//  th   油门(0/1)       air 离地高度(跳/坡)
 function recordTraceSample(dt) {
   if (!kartRoot || race.lapStartMs === null || !race.trace) return;
   race.recAcc += dt;
@@ -1035,7 +1042,15 @@ function recordTraceSample(dt) {
   t.s.push(D.phase !== 'none' ? D.phase[0]
     : (drive.state === 3 ? 'B' : drive.state === 2 ? 'b' : '-'));
   t.g.push(Math.round(drive.gauge + D.pending));
-  t.r = t.r || []; t.r.push(+(drive.roll || 0).toFixed(3));   // 车身倾斜角
+  t.r = t.r || []; t.r.push(+((drive.roll || 0)).toFixed(3));   // 车身倾斜角
+  const ch = (a, x) => { t[a] = t[a] || []; t[a].push(x); };     // v2 通道(旧对象兜底)
+  ch('y', +p.y.toFixed(2));
+  ch('w', +((drive.heading - drive.velDir) % (Math.PI * 2)).toFixed(3));   // 滑角
+  ch('dd', D.phase !== 'none' ? (D.dir || 0) : 0);                          // 漂移方向
+  ch('sb', +(D.sensBonus || 0).toFixed(2));                                 // 漂移加成
+  ch('st', +((keys['ArrowLeft'] || keys['a'] ? -1 : 0) + (keys['ArrowRight'] || keys['d'] ? 1 : 0)).toFixed(2));
+  ch('th', (keys['ArrowUp'] || keys['w']) ? 1 : 0);
+  ch('air', +((drive.airY || 0)).toFixed(2));
 }
 
 // =====================================================================
@@ -1132,6 +1147,8 @@ function validateTrace(t) {
   const n = t.x.length;
   const sameLen = a => !Array.isArray(a) || a.length === n;
   if (!sameLen(t.z) || !sameLen(t.h) || !sameLen(t.v) || !sameLen(t.cum)) return false;
+  for (const oc of ['r', 'y', 'w', 'dd', 'sb', 'st', 'th', 'air'])   // v2 可选通道: 有则必须逐样本对齐
+    if (t[oc] && t[oc].length !== n) return false;
   if (t.g && t.g.length !== n) return false;                 // 集气曲线必须逐样本对齐
   if (t.s && t.s.length !== n) return false;
   if (!t.h.every(h => typeof h === 'number' && isFinite(h))) return false;
@@ -1358,6 +1375,7 @@ function aiFinishLap(ai, lapMs) {
     const total = cum[cum.length - 1];
     if (total < window.__FR.length * 10 * 0.8) { updateAiHud(); return; }
     const nt = { x: t.x, z: t.z, h: t.h, v: t.v, s: t.s || [], r: t.r || [], cum, total };
+    for (const oc of ['y', 'w', 'dd', 'sb', 'st', 'th', 'air']) if (t[oc]) nt[oc] = t[oc];
     if (!validateTrace(nt)) { updateAiHud(); return; }   // 自检不合格: 不晋级为参考
     ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
@@ -1453,6 +1471,7 @@ function updateAIs(dt) {
     if (!(ai.rev > 0))   // 倒车脱困期间游标暂停, 不倒退录像
       ai.cursor = (ai.cursor + (dt / 0.1) * Math.max(0, Math.min(1.6, ai.speed / vRef))) % n;
     const idx = Math.floor(ai.cursor) % n;
+    ai.replayY = t.y && t.y[idx] !== undefined ? t.y[idx] : null;   // v2: 记录高度优先
     ai.hintTr = idx;
     // 过线(轨迹环回) = AI 完成一圈: 计时 + 自录制落盘 + 淘汰/学习
     // 完成圈双门槛: lapT0 已开表 + 自录制足够长(>=300 样本 ≈ 30s 行驶)。
@@ -1677,7 +1696,8 @@ function updateAIs(dt) {
     {
       // 坡道平滑: 最近段在坡道上翻转时 routeGroundY 逐帧突跳 => 模型抖动
       // (玩家 y 由自身连续积分驱动无此问题)。AI 对 y 做低通滤波跟随。
-      const gy = routeGroundY(ai.x, ai.z, ai.hintFr);
+      // v2 录像带 y 通道时优先复放记录高度(与玩家过坡时的真实高度一致)。
+      const gy = ai.replayY !== null ? ai.replayY : routeGroundY(ai.x, ai.z, ai.hintFr);
       ai.y += (gy - ai.y) * Math.min(1, 12 * dt);
     }
     ai.root.position.set(ai.x, ai.y, ai.z);
@@ -1702,17 +1722,26 @@ function updateAIs(dt) {
     ai.ui = { up: ai.speed < vTgt, down: vTgt < ai.speed - 1,
               left: ai.steer > 0.25, right: ai.steer < -0.25,
               shift: driftSamp, ctrl: ai.state === 3 };
-    // 自录制(0.1s, 与玩家采样同构, 含漂移通道 s => AI 学自己的圈也继承集气行为)
+    // 自录制(0.1s, 与玩家 v2 采样同构: 全通道, AI 学自己的圈继承全部资源行为)
     ai.recAcc += dt;
     if (ai.recAcc >= 0.1) {
       ai.recAcc -= 0.1;
-      if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [], s: [] };
+      if (!ai.buf) ai.buf = { x: [], z: [], h: [], v: [], s: [], g: [] };
       ai.buf.x.push(+ai.x.toFixed(2)); ai.buf.z.push(+ai.z.toFixed(2));
       ai.buf.h.push(+ai.heading.toFixed(3)); ai.buf.v.push(+ai.speed.toFixed(2));
       ai.buf.r = ai.buf.r || [];
       ai.buf.r.push(+(ai.roll || 0).toFixed(3));   // 自录制: 记 AI 自身实时侧倾
       ai.buf.s.push(ai.state === 3 ? 'B' : (ai.state === 2 || ai.boostT > 0) ? 'b'
         : driftSamp ? 'a' : '-');
+      ai.buf.g.push(Math.round(ai.gauge));         // 集气曲线(自录制也全量记录)
+      const bch = (a, x) => { ai.buf[a] = ai.buf[a] || []; ai.buf[a].push(x); };
+      bch('y', +ai.y.toFixed(2));
+      bch('w', +((ai.heading - ai.velDir) % (Math.PI * 2)).toFixed(3));
+      bch('dd', driftSamp ? ai.iq.revDir : 0);     // 方向占位(视觉由 h/w 复原)
+      bch('sb', 0);
+      bch('st', +ai.steer.toFixed(2));
+      bch('th', ai.speed < vTgt ? 1 : 0);
+      bch('air', 0);
     }
   }
   // 碰碰车碰撞: 玩家 + 全部 AI(位置分离 + 法向冲量 e=0.4); 礼仪期规则见 grace
