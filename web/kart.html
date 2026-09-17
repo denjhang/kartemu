@@ -1381,13 +1381,17 @@ function aiFinishLap(ai, lapMs) {
     ai.ownRec = { ms: Math.round(lapMs), ts: Date.now(), trace: nt };
     ai.rec = ai.ownRec; ai.bestMs = ai.ownRec.ms;
     ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
-    ai.prevG = undefined; ai.prevGIdx = -1; ai.aGrant = 0; ai.aUse = 0;   // 换参考轨迹后重定位+清账
+    // 跨圈不重置资源(用户规则): 气/槽按真实情况延续 —— 换参考线只重定位游标,
+    // 账目重新对齐当前实物(授 = 耗 + 现有满槽数), 审计不会把延续的槽清掉
+    ai.prevG = undefined; ai.prevGIdx = -1;
+    ai.aGrant = (ai.aUse || 0) + ai.slots.filter(s => s === 6).length;
   }
   // 玩家跑出更快圈(非黑名单且自检合格) => 改学玩家
   const learn = race.records.find(r => !aiBanned.has(r) && validateTrace(r.trace));
   if (learn && learn.ms < ai.rec.ms) {
     ai.rec = learn; ai.hintTr = 0; ai.prevTrIdx = 0; ai.cursor = 0;
-    ai.prevG = undefined; ai.prevGIdx = -1; ai.aGrant = 0; ai.aUse = 0;   // 换录像后重置资源复放账目
+    ai.prevG = undefined; ai.prevGIdx = -1;   // 换录像后重定位(资源账目延续)
+    ai.aGrant = (ai.aUse || 0) + ai.slots.filter(s => s === 6).length;
   }
   updateAiHud();
 }
