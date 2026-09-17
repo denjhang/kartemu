@@ -1512,6 +1512,9 @@ function updateAIs(dt) {
       // 每次环回都重开计时与录制(含毛刺环回)
       ai.lapT0 = performance.now();
       ai.buf = null; ai.recAcc = 0;
+      // 集气账目随环回重开: 不允许跨圈样本比较(末样本 vs 首样本的假"满->低"
+      // 落账沿会给 AI 虚增槽位 => 第2/3圈起大喷不符合事实的根因)
+      ai.prevG = undefined; ai.prevGIdx = -1;
     }
     // 累计里程(排名): 差值必须用更新前的 prevTrIdx 计算(先赋值则恒为 0
     // => AI 里程永不增长 => 玩家永远第 1, 与玩家侧 prevFr 同型 bug)
@@ -1589,6 +1592,16 @@ function updateAIs(dt) {
         ai.stT.t2 = 0; ai.stT.x = ai.x; ai.stT.z = ai.z;
       }
     }
+    // 路径自检(用户规则): 实际坐标持续偏离记录路径(>4.5m 超 1.2s) = 卡进去了
+    // => 自动倒车: 怎么卡进去的就怎么倒出来 —— 车头背向赛道中心线最近点,
+    // 倒回赛道中央后再回线(倒车行为见下方 rev 分支)。
+    if (!(ai.rev > 0)) {
+      const devNow = Math.hypot(t.x[idx] - ai.x, t.z[idx] - ai.z);
+      if (devNow > 4.5) {
+        ai.devT = (ai.devT || 0) + dt;
+        if (ai.devT > 1.2) { ai.rev = 1.4; ai.devT = 0; }
+      } else ai.devT = 0;
+    }
     const rev = ai.rev > 0;
     if (rev) {
       vTgt = -6;                                   // 倒车脱困
@@ -1619,7 +1632,8 @@ function updateAIs(dt) {
     if (t.g && t.g[idx] !== undefined) {
       const cur = Math.max(0, t.g[idx] || 0);
       const prev = ai.prevG === undefined ? cur : ai.prevG;
-      if (ai.prevG !== undefined && idx !== ai.prevGIdx &&
+      // 授槽双保险: 只认"同圈内相邻样本"的满->低沿(prevGIdx < idx), 环回/倒退不授
+      if (ai.prevG !== undefined && idx > ai.prevGIdx &&
           prev >= OFFICIAL.driftMaxGauge * 0.75 &&
           cur <= prev - OFFICIAL.driftMaxGauge * 0.5) {
         const slot = ai.slots.indexOf(-1);
