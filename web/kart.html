@@ -1804,6 +1804,16 @@ function updateAIs(dt) {
           SFX.lastCrash = performance.now();
           sfxPlay('crash', { volume: Math.min(1, Math.abs(rv) * 0.12) });
         }
+        // AI 互相碰撞同样有碰撞声: 距离衰减(听音中心 = 玩家/被观战 AI),
+        // 音量随撞击强度, 独立冷却 250ms 防止 8 车剐蹭刷屏(玩家参与的对撞
+        // 由上一分支全量播放, 不重复)
+        if (Math.abs(rv) > 3 && !A.player && !B.player &&
+            performance.now() - SFX.lastAiCrash > 250) {
+          SFX.lastAiCrash = performance.now();
+          const mx = (A.x + B.x) / 2, mz = (A.z + B.z) / 2;
+          const vol = aiVol(mx, mz) * Math.min(1, Math.abs(rv) * 0.12);
+          if (vol > 0.03) sfxPlay('crash', { volume: vol });
+        }
       }
       // 玩家标量速度 = 碰撞后速度矢量在行进方向的投影 —— 动量定理如实生效:
       // 被后车追尾会获得前向动量(加速), 顶前车才损失动能
@@ -1826,7 +1836,7 @@ function updateAIs(dt) {
 
 // ---- 引擎/效果音(官方 $u 语义, REV_COMPARE §三) ----
 const SFX = { ctx: null, motor: null, motorGain: null, lastMotorUpd: 0,
-              drift: null, lastCrash: 0, unlocked: false, buffers: {} };
+              drift: null, lastCrash: 0, lastAiCrash: 0, unlocked: false, buffers: {} };
 function sfxUnlock() {
   if (SFX.unlocked) { SFX.ctx && SFX.ctx.resume(); return; }
   SFX.unlocked = true;
