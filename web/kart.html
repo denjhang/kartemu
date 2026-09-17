@@ -1613,7 +1613,7 @@ function updateAIs(dt) {
       if (ai.stT.t2 >= 0.7) {
         const moved = Math.hypot(ai.x - ai.stT.x, ai.z - ai.stT.z);
         if (moved < 1.2 && (ai.speed > 3 || (ai.speed < 2 && vTgt > 5))) {
-          ai.rev = 1.2;
+          ai.rev = 5;   // 用户判定: 倒车要倒够(~5s)自然出来, 半秒就往前走永远卡在里面
           ai.dodgeT = 0;
         }
         ai.stT.t2 = 0; ai.stT.x = ai.x; ai.stT.z = ai.z;
@@ -1626,7 +1626,7 @@ function updateAIs(dt) {
       const devNow = Math.hypot(t.x[idx] - ai.x, t.z[idx] - ai.z);
       if (devNow > 4.5) {
         ai.devT = (ai.devT || 0) + dt;
-        if (ai.devT > 1.2) { ai.rev = 1.4; ai.devT = 0; }
+        if (ai.devT > 1.2) { ai.rev = 5; ai.devT = 0; }   // 倒车倒够5s再回线
       } else ai.devT = 0;
     }
     const rev = ai.rev > 0;
@@ -1728,7 +1728,8 @@ function updateAIs(dt) {
     }
     if (driftSamp) dropAiSkid(ai);
     else for (const s of ai.skids) s.last = null;
-    // 围栏夹回(不许穿墙)
+    // 围栏夹回(不许穿墙); 撞墙音效: 距离衰减(听音中心 = 玩家/被观战 AI),
+    // 音量随撞墙时车速, 400ms 全局冷却防连续磨墙刷屏
     {
       const rd = routeDist(ai.x, ai.z, ai.hintFr, ai.y);
       ai.hintFr = rd.i;
@@ -1737,6 +1738,11 @@ function updateAIs(dt) {
         const kk = (ROAD_HALF + 0.35) / (rd.dist || 1);
         ai.x = fr.p[0] + (ai.x - fr.p[0]) * kk;
         ai.z = fr.p[2] + (ai.z - fr.p[2]) * kk;
+        if (Math.abs(ai.speed) > 4 && performance.now() - SFX.lastAiWall > 400) {
+          SFX.lastAiWall = performance.now();
+          const vol = aiVol(ai.x, ai.z) * Math.min(1, Math.abs(ai.speed) * 0.09);
+          if (vol > 0.03) sfxPlay('crash', { volume: vol });
+        }
         ai.speed *= 0.5;
       }
     }
@@ -1850,7 +1856,7 @@ function updateAIs(dt) {
 
 // ---- 引擎/效果音(官方 $u 语义, REV_COMPARE §三) ----
 const SFX = { ctx: null, motor: null, motorGain: null, lastMotorUpd: 0,
-              drift: null, lastCrash: 0, lastAiCrash: 0, unlocked: false, buffers: {} };
+              drift: null, lastCrash: 0, lastAiCrash: 0, lastAiWall: 0, unlocked: false, buffers: {} };
 function sfxUnlock() {
   if (SFX.unlocked) { SFX.ctx && SFX.ctx.resume(); return; }
   SFX.unlocked = true;
