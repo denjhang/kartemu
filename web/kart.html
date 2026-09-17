@@ -920,7 +920,7 @@ function resetLapProgress() {
     ai.hintTr = 0; ai.prevTrIdx = 0; ai.lap = 0; ai.dist = 0;
     ai.gauge = 0; ai.prevG = undefined; ai.prevGIdx = -1; ai.prevH = undefined;
     ai.slots = [-1, -1]; ai.state = 0; ai.stateMs = 0; ai.boostT = 0;
-    ai.steer = 0;
+    ai.steer = 0; ai.dodge = 0; ai.dodgeT = 0; ai.rev = 0;
     ai.lapT0 = null; ai.recAcc = 0; ai.buf = null; ai.boostT = 0;
     ai.root && ai.root.position.set(ai.x, ai.y, ai.z);
   }
@@ -1218,6 +1218,11 @@ async function addAI() {
       lapT0: null, recAcc: 0, buf: null,   // 自录制
       // 资源状态与玩家同规则: 集气条 + 双 N2O 槽 + 喷气状态 + 道具数
       gauge: 0, slots: [-1, -1], state: 0, stateMs: 0, item: 0,
+      // 个体判别参数(每个 AI 独立): 前瞻系数/纠偏激进度/车道偏移(按序铺开避免同线)/脱困甩头方向
+      iq: { look: 0.75 + Math.random() * 0.7,
+            aggr: 0.7 + Math.random() * 0.8,
+            lane: (aiList.length % 5 - 2) * 1.1 + (Math.random() - 0.5) * 0.6,
+            revDir: Math.random() < 0.5 ? 1 : -1 },
     };
     if (!ai.rec) { aiAdding = false; return; }   // 无一条通过播放自检的录像: 不添加
     // 喷火: port0 三层锥(与玩家同构)
@@ -1479,41 +1484,72 @@ function updateAIs(dt) {
       if (Math.abs(dd) <= 40) ai.dist = (ai.dist || 0) + dd;
     }
     ai.prevTrIdx = idx;
-    // 转向 = 如实复放记录车头角 h[](玩家怎么转 AI 就怎么转, 无任何自研转向):
-    // 采样间隔 0.1s, 用快速追踪平滑掉采样台阶, 视觉与玩家录像完全一致。
-    // 漂移姿态(水平方向车头与速度的夹角 = 侧滑)由玩家同款抓地模型自然呈现:
-    // 模型朝向 = 复放车头, 位移沿 velDir(抓地跟随), 两者夹角即录像里的漂移角。
+    // 车头 = 录像复放为基准 + 各自独立的自主纠偏(录像只是行动指南, 不是枷锁):
+    // 贴着录像线时纠偏权重≈0 —— 完全按录像跑, 转弯/漂移观感与玩家一致;
+    // 被撞离线/绕开前车后, 按各自 iq(前瞻/车道/激进度)自主微调车头回到线内,
+    // 8 个 AI 各有一套参数 => 走线各不相同, 绝不会全部卡死在同一个弯道。
+    ai.iq = ai.iq || { look: 1, aggr: 1, lane: 0, revDir: 1 };   // 旧对象兜底
     {
-      const hPrev = ai.prevH === undefined ? (t.h[idx] || 0) : ai.prevH;
-      let hd = ((t.h[idx] || 0) - hPrev) % (Math.PI * 2);
-      if (hd > Math.PI) hd -= Math.PI * 2;
-      if (hd < -Math.PI) hd += Math.PI * 2;
-      ai.prevH = t.h[idx] || 0;
-      const steerAnim = dt > 0 ? Math.max(-1, Math.min(1, (hd / dt) / 2.5)) : 0;   // 仅驱动方向盘动画
-      ai.steer += (steerAnim - ai.steer) * Math.min(1, 8 * dt);
+      const look = (6 + Math.abs(ai.speed) * 0.25) * ai.iq.look;
+      const sHere = t.cum[idx];
+      let li = idx;
+      while (li < n - 1 && t.cum[li] - sHere < look) li++;
+      if (li >= n - 1) li = 0;
+      const th = t.h[li] || 0;
+      const trx = -Math.cos(th), trz = Math.sin(th);
+      const lane = ai.iq.lane + (ai.dodge || 0);
+      const dx = t.x[li] + trx * lane - ai.x, dz = t.z[li] + trz * lane - ai.z;
+      const desired = Math.atan2(dx, dz);
+      let diff = (desired - (t.h[idx] || 0)) % (Math.PI * 2);
+      if (diff > Math.PI) diff -= Math.PI * 2;
+      if (diff < -Math.PI) diff += Math.PI * 2;
+      const dev = Math.hypot(t.x[idx] - ai.x, t.z[idx] - ai.z);
+      const w = Math.min(1, dev / 2.5) * ai.iq.aggr;      // 偏线越远纠偏越强, 线上为 0
+      const corr = Math.max(-2.2, Math.min(2.2, diff * w * 2.5));
       ai.heading = angleLerp(ai.heading, t.h[idx] || ai.heading, 1 - Math.exp(-20 * dt));
+      ai.heading += corr * dt;
+      ai.steer += (Math.max(-1, Math.min(1, corr / 2.2)) - ai.steer) * Math.min(1, 8 * dt);   // 方向盘动画 = 微调量
     }
     // 跟车刹车(前车锥内保车距, 防持续追尾抖动)
     let vCap = Infinity;
+    let blockedSlow = null;
     for (const b of aiTraffic) {
       if (b.self === ai) continue;
       const bx = b.x - ai.x, bz = b.z - ai.z;
       const bd = Math.hypot(bx, bz);
       if (bd < 0.1 || bd > 9) continue;
       const fwd = (bx * Math.sin(ai.heading) + bz * Math.cos(ai.heading)) / bd;
-      if (fwd > 0.7) vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
+      if (fwd > 0.7) {
+        vCap = Math.min(vCap, b.v + (bd - 2.4) * 2.5);
+        if (bd < 3.5 && b.v < 3) blockedSlow = b;   // 前方近距死车/慢车
+      }
+    }
+    // 弯道堵点超车: 前方近距慢车(非起步礼仪期) => 临时横向绕到 blocker 异侧,
+    // 各 AI 车道/方向参数不同, 不会整堆挤在同一条线上互相顶死
+    if (blockedSlow && !grace && ai.dodgeT <= 0) {
+      const thh = t.h[idx] || 0, trx2 = -Math.cos(thh), trz2 = Math.sin(thh);
+      const latB = (blockedSlow.x - ai.x) * trx2 + (blockedSlow.z - ai.z) * trz2;
+      ai.dodge = (latB > 0 ? -1 : 1) * 1.8;
+      ai.dodgeT = 1.5;
     }
     // 速度 = 记录曲线完整复刻(无任何削弱) + 起步小喷窗口加成
     let vTgt = Math.max(0, Math.min(Math.max(4, t.v[idx]) + (ai.boostT > 0 ? 4 : 0), vCap));
     if (ai.boostT > 0) ai.boostT -= dt;
-    // 自助脱困: 顶住不动(0.7s 位移 <1.2m 且在给油) => 倒车 1.2s 自己退出
+    // 自助脱困(升级): 两种卡死都认 ——
+    //  1) 油门空转: 0.7s 位移 <1.2m 且车速不低(顶墙磨);
+    //  2) 顶死不动: 0.7s 位移 <1.2m 且几乎没速度但目标速度很高(正对墙/被堵死)。
+    // 脱困 = 倒车 1.2s + 按各自 iq.revDir 甩头(方向因人而异, 不会整堆 AI 同向同动作);
+    // 脱困后 2.5s 内给一个横向 dodge 偏移, 从堵点侧面绕出去再回线。
     ai.stT = ai.stT || { t2: 0, x: ai.x, z: ai.z };
     ai.rev = ai.rev || 0;
     if (ai.rev <= 0) {
       ai.stT.t2 += dt;
       if (ai.stT.t2 >= 0.7) {
         const moved = Math.hypot(ai.x - ai.stT.x, ai.z - ai.stT.z);
-        if (moved < 1.2 && ai.speed > 3) ai.rev = 1.2;
+        if (moved < 1.2 && (ai.speed > 3 || (ai.speed < 2 && vTgt > 5))) {
+          ai.rev = 1.2;
+          ai.dodgeT = 0;
+        }
         ai.stT.t2 = 0; ai.stT.x = ai.x; ai.stT.z = ai.z;
       }
     }
@@ -1521,7 +1557,13 @@ function updateAIs(dt) {
     if (rev) {
       vTgt = -6;                                   // 倒车脱困
       ai.rev -= dt;
-      ai.steer += ((ai.steer >= 0 ? -1 : 1) - ai.steer) * Math.min(1, 4 * dt);   // 反向带方向
+      ai.heading += ai.iq.revDir * 1.1 * dt;       // 倒车同步甩头, 车头转向因人而异
+      ai.steer += (ai.iq.revDir - ai.steer) * Math.min(1, 4 * dt);
+      if (ai.rev <= 0) { ai.dodge = ai.iq.revDir * 1.8; ai.dodgeT = 2.5; }   // 出坑后侧面绕行
+    }
+    if (ai.dodgeT > 0) {
+      ai.dodgeT -= dt;
+      if (ai.dodgeT <= 0) ai.dodge = 0;            // 绕行窗口结束, 回归各自车道
     }
     let dv = vTgt - ai.speed;
     dv = Math.max(rev ? -40 : -OFFICIAL.gripBrake / OFFICIAL.mass, Math.min(OFFICIAL.forwardAccel / OFFICIAL.mass, dv * 2));
